@@ -1,0 +1,510 @@
+import * as THREE from 'three'
+import { Entity, type EntityType } from './Entity'
+
+export type AsteroidSize = 'xlarge' | 'large' | 'medium' | 'small' | 'tiny'
+
+export class Asteroid extends Entity {
+  private size: AsteroidSize
+  private rotationSpeed: THREE.Vector3
+  private material!: THREE.MeshStandardMaterial
+  private pulseSpeed: number
+  private pulseOffset: number
+  private wave: number
+  private health: number
+  private maxHealth: number
+  private isWarping: boolean = false
+  private warpProgress: number = 0
+  private warpDuration: number = 1.0 // 1 second warp-in
+  private targetScale: THREE.Vector3 = new THREE.Vector3(1, 1, 1)
+  private targetVelocity: THREE.Vector3 = new THREE.Vector3(0, 0, 0) // Stored velocity for after warp-in
+  private isDying: boolean = false // Death animation for smallest rocks
+  private deathProgress: number = 0
+  private deathDuration: number = 0.5 // 0.5 second death animation
+  private isSplitting: boolean = false // Split animation when breaking
+  private splitProgress: number = 0
+  private splitDuration: number = 0.15 // 0.15 second split bounce
+
+  constructor(size: AsteroidSize, position: THREE.Vector3, wave: number = 1, enableWarpIn: boolean = false) {
+    super()
+    this.size = size
+    this.position.copy(position)
+    this.wave = wave
+
+    // Rotation speed based on size - majestic for large, faster for small
+    // Larger rocks rotate more slowly and majestically, smaller ones spin faster
+    let baseRotationSpeed: number
+    switch (this.size) {
+      case 'xlarge':
+        baseRotationSpeed = 0.3 + Math.random() * 0.4 // 0.3-0.7 rad/s - very slow, majestic
+        break
+      case 'large':
+        baseRotationSpeed = 0.5 + Math.random() * 0.5 // 0.5-1.0 rad/s - slow
+        break
+      case 'medium':
+        baseRotationSpeed = 0.8 + Math.random() * 0.6 // 0.8-1.4 rad/s - moderate
+        break
+      case 'small':
+        baseRotationSpeed = 1.2 + Math.random() * 0.8 // 1.2-2.0 rad/s - fast
+        break
+      case 'tiny':
+        baseRotationSpeed = 1.8 + Math.random() * 1.2 // 1.8-3.0 rad/s - very fast
+        break
+    }
+
+    // Prefer rotation around one primary axis (more natural) with subtle secondary rotations
+    // Choose primary axis randomly
+    const primaryAxis = Math.floor(Math.random() * 3) // 0=x, 1=y, 2=z
+    this.rotationSpeed = new THREE.Vector3(0, 0, 0)
+    
+    // Primary rotation axis gets full speed
+    this.rotationSpeed.setComponent(primaryAxis, baseRotationSpeed * (Math.random() > 0.5 ? 1 : -1))
+    
+    // Secondary axes get 10-30% of primary speed for subtle wobble
+    const secondaryAmount = 0.1 + Math.random() * 0.2
+    for (let i = 0; i < 3; i++) {
+      if (i !== primaryAxis) {
+        this.rotationSpeed.setComponent(i, baseRotationSpeed * secondaryAmount * (Math.random() > 0.5 ? 1 : -1))
+      }
+    }
+
+    // Pulsing parameters for dynamic emissive effect
+    this.pulseSpeed = 0.5 + Math.random() * 1.5
+    this.pulseOffset = Math.random() * Math.PI * 2
+
+    // Alternating difficulty: Asteroids only upgrade on EVEN waves
+    // Wave 1→1, Wave 2→2, Wave 3→2, Wave 4→3, Wave 5→3, etc.
+    const asteroidEffectiveWave = 1 + Math.floor(this.wave / 2)
+
+    // Set velocity (scales with asteroid difficulty)
+    const baseSpeed = 4
+    const waveSpeedBonus = Math.min(asteroidEffectiveWave * 0.3, 6) // Up to +6 speed by wave 20
+    const totalSpeed = baseSpeed + waveSpeedBonus
+    this.velocity.set(
+      (Math.random() - 0.5) * totalSpeed,
+      (Math.random() - 0.5) * totalSpeed,
+      0
+    )
+
+    // Set size, radius, and health based on size type
+    // Scale size progressively with asteroid difficulty (up to 3x by wave 10)
+    const waveScale = Math.min(1.0 + (asteroidEffectiveWave - 1) * 0.2, 3.0) // 1.0x to 3.0x scaling
+
+    // Volume-conserving radii: when splitting, total volume of children = parent volume
+    // xlarge splits into 3 children, others split into 2
+    // For 2 children: r_child = r_parent / ∛2 ≈ r_parent / 1.26
+    // For 3 children: r_child = r_parent / ∛3 ≈ r_parent / 1.442
+    switch (this.size) {
+      case 'xlarge':
+        this.radius = 3.0 * waveScale // Base 3.0 (splits into 3× large)
+        this.health = 5 // 5 hits to destroy - shows visible damage progression
+        this.maxHealth = 5
+        break
+      case 'large':
+        this.radius = 2.08 * waveScale // 3.0 / 1.442 ≈ 2.08 (splits into 2× medium)
+        this.health = 4 // 4 hits to destroy
+        this.maxHealth = 4
+        break
+      case 'medium':
+        this.radius = 1.65 * waveScale // 2.08 / 1.26 ≈ 1.65 (splits into 2× small)
+        this.health = 3 // 3 hits to destroy
+        this.maxHealth = 3
+        break
+      case 'small':
+        this.radius = 1.31 * waveScale // 1.65 / 1.26 ≈ 1.31 (splits into 2× tiny)
+        this.health = 2 // 2 hits to destroy
+        this.maxHealth = 2
+        break
+      case 'tiny':
+        this.radius = 1.04 * waveScale // 1.31 / 1.26 ≈ 1.04 (final, doesn't split)
+        this.health = 1 // 1 hit to destroy
+        this.maxHealth = 1
+        break
+    }
+
+    this.createMesh()
+  }
+
+  private createMesh() {
+    // Use improved Three.js primitives with better detail levels
+    // Create visual variety through geometry choice and scaling
+    let geometry: THREE.BufferGeometry
+
+    // Different geometries for variety - improved detail levels
+    const geometryType = Math.floor(Math.random() * 4)
+    switch (geometryType) {
+      case 0:
+        // Icosahedron - 20 faces, very spherical, higher detail
+        geometry = new THREE.IcosahedronGeometry(this.radius, 2) // Increased detail from 1 to 2
+        break
+      case 1:
+        // Dodecahedron - 12 pentagonal faces, slightly subdivided
+        geometry = new THREE.DodecahedronGeometry(this.radius, 1) // Increased detail from 0 to 1
+        break
+      case 2:
+        // Octahedron - 8 faces, angular, subdivided
+        geometry = new THREE.OctahedronGeometry(this.radius, 1) // Increased detail from 0 to 1
+        break
+      case 3:
+      default:
+        // SphereGeometry with moderate segments for faceted look
+        geometry = new THREE.SphereGeometry(this.radius, 12, 9) // Increased segments from 8,6 to 12,9
+        break
+    }
+
+    // No vertex distortion - keep it clean and solid!
+
+    // Wave-based color palettes - SUBTLE tinting for visual progression
+    const wavePalettes = [
+      // Wave 1: Warm Brown - Starting zone
+      { base: 0x7A6A5A, emissive: 0x4A3322, name: 'Warm Brown' },
+      // Wave 2: Cool Gray/Blue - Ocean depths
+      { base: 0x6A7A85, emissive: 0x334455, name: 'Ocean Blue' },
+      // Wave 3: Soft Purple - Twilight zone
+      { base: 0x7A6A85, emissive: 0x442255, name: 'Soft Purple' },
+      // Wave 4: Dusty Orange - Volcanic
+      { base: 0x8A6A50, emissive: 0x553322, name: 'Dusty Orange' },
+      // Wave 5: Muted Green - Alien forest
+      { base: 0x6A7A65, emissive: 0x334433, name: 'Muted Green' },
+      // Wave 6: Dark Red - Danger zone
+      { base: 0x7A5555, emissive: 0x442222, name: 'Dark Red' },
+      // Wave 7: Pale Cyan - Frozen wastes
+      { base: 0x6A7A7A, emissive: 0x335555, name: 'Pale Cyan' },
+      // Wave 8: Faded Gold - Treasure realm
+      { base: 0x8A7A60, emissive: 0x554433, name: 'Faded Gold' },
+      // Wave 9: Olive - Radioactive
+      { base: 0x7A7A60, emissive: 0x444422, name: 'Olive' },
+      // Wave 10+: Dusky Magenta - Void space
+      { base: 0x7A6A7A, emissive: 0x442244, name: 'Dusky Magenta' },
+    ]
+
+    // Select palette based on wave (cycle through if wave > 10)
+    const paletteIndex = Math.min(this.wave - 1, wavePalettes.length - 1)
+    const palette = wavePalettes[paletteIndex]
+
+    // Enhanced color variation using HSL for more natural variations
+    const baseColor = new THREE.Color(palette.base)
+    const emissiveColor = new THREE.Color(palette.emissive)
+
+    // Convert to HSL for better color variations
+    const baseHSL = { h: 0, s: 0, l: 0 }
+    baseColor.getHSL(baseHSL)
+
+    // Apply subtle HSL variations
+    baseHSL.h += (Math.random() - 0.5) * 0.05 // ±5% hue shift
+    baseHSL.s = Math.max(0, Math.min(1, baseHSL.s + (Math.random() - 0.5) * 0.15)) // ±15% saturation
+    baseHSL.l = Math.max(0, Math.min(1, baseHSL.l + (Math.random() - 0.5) * 0.2)) // ±20% lightness
+
+    baseColor.setHSL(baseHSL.h, baseHSL.s, baseHSL.l)
+
+    // Subtle emissive variation (just brightness)
+    const emissiveVariation = 0.85 + Math.random() * 0.3 // 0.85 to 1.15
+    emissiveColor.multiplyScalar(emissiveVariation)
+
+    // Create material with PBR properties for realistic lighting
+    this.material = new THREE.MeshStandardMaterial({
+      color: baseColor,
+      emissive: emissiveColor,
+      emissiveIntensity: 0.15, // Much more subtle glow
+      roughness: 0.85 + Math.random() * 0.15, // Very rough surface (0.85-1.0)
+      metalness: 0.1 + Math.random() * 0.25, // Slightly metallic minerals (0.1-0.35)
+      flatShading: true, // Angular, faceted look
+    })
+
+    this.mesh = new THREE.Mesh(geometry, this.material)
+    this.mesh.position.copy(this.position)
+
+    // Add non-uniform scaling for irregular asteroid shapes (squashed/stretched)
+    const scaleX = 0.8 + Math.random() * 0.4 // 0.8 to 1.2
+    const scaleY = 0.8 + Math.random() * 0.4 // 0.8 to 1.2
+    const scaleZ = 0.8 + Math.random() * 0.4 // 0.8 to 1.2
+    this.targetScale.set(scaleX, scaleY, scaleZ)
+    this.mesh.scale.copy(this.targetScale)
+
+    // Cast and receive shadows for depth
+    this.mesh.castShadow = true
+    this.mesh.receiveShadow = true
+  }
+
+  public enableWarpIn() {
+    this.isWarping = true
+    this.warpProgress = 0
+
+    // Start far away in z-space (distant in space)
+    this.mesh.position.z = -50
+
+    // Start tiny (will grow to normal size)
+    this.mesh.scale.set(0.05, 0.05, 0.05)
+
+    // Store current velocity and freeze asteroid during warp-in
+    // This prevents asteroids from hitting the player during the animation
+    this.targetVelocity.copy(this.velocity)
+    
+    // Safety: ensure target velocity is never zero (would lock asteroid permanently)
+    const targetSpeed = Math.sqrt(this.targetVelocity.x * this.targetVelocity.x + this.targetVelocity.y * this.targetVelocity.y)
+    if (targetSpeed < 0.5) {
+      const angle = Math.random() * Math.PI * 2
+      const minSpeed = 3.0
+      this.targetVelocity.x = Math.cos(angle) * minSpeed
+      this.targetVelocity.y = Math.sin(angle) * minSpeed
+    }
+    
+    this.velocity.set(0, 0, 0)
+  }
+
+  /**
+   * Trigger split animation - bouncy effect when rock breaks
+   */
+  public triggerSplitAnimation() {
+    this.isSplitting = true
+    this.splitProgress = 0
+
+    // Add velocity boost in random direction for bounce effect
+    const boostAngle = Math.random() * Math.PI * 2
+    const boostMagnitude = 3 + Math.random() * 2 // 3-5 units/sec boost
+    this.velocity.x += Math.cos(boostAngle) * boostMagnitude
+    this.velocity.y += Math.sin(boostAngle) * boostMagnitude
+
+    // Increase rotation speed for dramatic spin
+    this.rotationSpeed.multiplyScalar(2 + Math.random()) // 2-3x faster rotation
+  }
+
+  /**
+   * Trigger death animation - fancy effect for smallest rocks
+   */
+  public triggerDeathAnimation() {
+    this.isDying = true
+    this.deathProgress = 0
+  }
+
+  /**
+   * Check if death animation is complete
+   */
+  public isDeathAnimationComplete(): boolean {
+    return this.isDying && this.deathProgress >= 1.0
+  }
+
+  /**
+   * Check if asteroid is currently dying (to skip collision detection)
+   */
+  public isDyingNow(): boolean {
+    return this.isDying
+  }
+
+  public update(deltaTime: number, ...args: any[]) {
+    // Handle death animation (fancy effect for smallest rocks)
+    if (this.isDying) {
+      this.deathProgress += deltaTime / this.deathDuration
+
+      if (this.deathProgress >= 1.0) {
+        this.deathProgress = 1.0
+        // Animation complete - will be removed by Game.ts
+        return
+      }
+
+      // Ease-in-out for smooth animation
+      const t = this.deathProgress
+      const eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2
+
+      // Spin faster and faster
+      const spinMultiplier = 1 + eased * 5 // Up to 6x rotation speed
+      this.mesh.rotation.x += this.rotationSpeed.x * deltaTime * spinMultiplier
+      this.mesh.rotation.y += this.rotationSpeed.y * deltaTime * spinMultiplier
+      this.mesh.rotation.z += this.rotationSpeed.z * deltaTime * spinMultiplier
+
+      // Shrink to nothing
+      const scale = 1 - eased
+      this.mesh.scale.set(
+        this.targetScale.x * scale,
+        this.targetScale.y * scale,
+        this.targetScale.z * scale
+      )
+
+      // Fade out emissive (dim the light)
+      this.material.emissiveIntensity = 0.3 * (1 - eased)
+
+      // Still update position during death animation
+      this.position.x += this.velocity.x * deltaTime * 0.5 // Slower movement
+      this.position.y += this.velocity.y * deltaTime * 0.5
+      this.mesh.position.x = this.position.x
+      this.mesh.position.y = this.position.y
+
+      return // Skip normal update logic
+    }
+
+    // Handle split animation (bouncy effect when breaking)
+    if (this.isSplitting) {
+      this.splitProgress += deltaTime / this.splitDuration
+
+      if (this.splitProgress >= 1.0) {
+        this.isSplitting = false
+        this.splitProgress = 1.0
+      }
+
+      // Elastic bounce effect - overshoots then settles
+      const t = this.splitProgress
+      const c4 = (2 * Math.PI) / 3
+      const eased = t === 0 ? 0 : t === 1 ? 1 : Math.pow(2, -10 * t) * Math.sin((t * 10 - 0.75) * c4) + 1
+
+      // Scale bounce - grows slightly then returns to normal
+      const bounceScale = 1 + (1 - eased) * 0.3 // Up to 1.3x size, then back to 1.0x
+      this.mesh.scale.set(
+        this.targetScale.x * bounceScale,
+        this.targetScale.y * bounceScale,
+        this.targetScale.z * bounceScale
+      )
+    }
+
+    // Handle warp-in animation
+    if (this.isWarping) {
+      this.warpProgress += deltaTime / this.warpDuration
+
+      if (this.warpProgress >= 1.0) {
+        // Warp complete - restore velocity
+        this.isWarping = false
+        this.warpProgress = 1.0
+        this.velocity.copy(this.targetVelocity)
+      }
+      
+      // Safety timeout: if warp-in takes too long (>2 seconds), force completion
+      if (this.warpProgress * this.warpDuration > 2.0) {
+        this.isWarping = false
+        this.warpProgress = 1.0
+        this.velocity.copy(this.targetVelocity)
+      }
+
+      // Ease-out cubic for smooth deceleration
+      const eased = 1 - Math.pow(1 - this.warpProgress, 3)
+
+      // Animate z position from -50 to 0
+      this.mesh.position.z = -50 * (1 - eased)
+
+      // Animate scale from 0.05 to target scale
+      const currentScale = 0.05 + (1 - 0.05) * eased
+      this.mesh.scale.set(
+        this.targetScale.x * currentScale,
+        this.targetScale.y * currentScale,
+        this.targetScale.z * currentScale
+      )
+    }
+
+    // Update position based on velocity (only if not warping or warp is complete)
+    // During warp-in, velocity is 0, so position doesn't change (intentional)
+    // After warp-in completes, velocity is restored and position updates normally
+    if (!this.isWarping) {
+      this.position.x += this.velocity.x * deltaTime
+      this.position.y += this.velocity.y * deltaTime
+
+      // Apply very subtle velocity damping (simulates space dust friction)
+      // 0.9995 per frame = loses ~0.05% speed per frame = even more gradual slowdown
+      // This prevents asteroids from getting stuck at edges
+      const dampingFactor = Math.pow(0.9995, deltaTime * 60) // Frame-rate independent
+      this.velocity.x *= dampingFactor
+      this.velocity.y *= dampingFactor
+
+      // Keep asteroids moving - prevent them from becoming immobile and non-interactive
+      // This prevents asteroids from accumulating at edges or getting stuck after collisions
+      const speed = Math.sqrt(this.velocity.x * this.velocity.x + this.velocity.y * this.velocity.y)
+      if (speed < 0.5) {
+        // Give a noticeable random push to keep them moving and visible
+        const angle = Math.random() * Math.PI * 2
+        const minSpeed = 2.0 + Math.random() * 3.0 // 2-5 units/sec - ensures visible movement
+        this.velocity.x = Math.cos(angle) * minSpeed
+        this.velocity.y = Math.sin(angle) * minSpeed
+      }
+    }
+
+    // Update rotation - smooth, controlled rotation around primary axis
+    this.mesh.rotation.x += this.rotationSpeed.x * deltaTime
+    this.mesh.rotation.y += this.rotationSpeed.y * deltaTime
+    this.mesh.rotation.z += this.rotationSpeed.z * deltaTime
+
+    // Subtle pulsing emissive effect
+    const time = performance.now() / 1000
+    const pulse = Math.sin(time * this.pulseSpeed + this.pulseOffset) * 0.5 + 0.5
+    this.material.emissiveIntensity = 0.1 + pulse * 0.15 // Oscillates between 0.1 and 0.25 (more subtle)
+
+    // Update mesh position (x, y only - z is handled by warp animation)
+    this.mesh.position.x = this.position.x
+    this.mesh.position.y = this.position.y
+    if (!this.isWarping) {
+      this.mesh.position.z = 0 // Ensure z is 0 when not warping
+    }
+  }
+
+  public getSize(): AsteroidSize {
+    return this.size
+  }
+
+  public takeDamage(amount: number = 1, bulletVelocity?: THREE.Vector3): boolean {
+    this.health -= amount
+
+    // Update visual feedback based on damage
+    if (this.health > 0) {
+      // Apply momentum transfer from bullet impact
+      if (bulletVelocity) {
+        // Heavy rocks but bullets push them visibly
+        // Smaller asteroids are more affected than large ones
+        const baseMomentum = 0.15 // Increased from 0.08 - more visible push
+        const sizeFactor = 1.0 / Math.max(this.radius, 0.5) // Smaller = more effect
+        const randomness = 0.7 + Math.random() * 0.6 // 0.7 to 1.3 - randomize impact
+
+        const momentumTransfer = baseMomentum * sizeFactor * randomness
+
+        // Add slight angular deflection (rock hits off-center, not perfectly aligned)
+        const deflectionAngle = (Math.random() - 0.5) * 0.4 // ±0.2 radians (~11 degrees)
+        const cos = Math.cos(deflectionAngle)
+        const sin = Math.sin(deflectionAngle)
+
+        // Rotate bullet velocity slightly for off-center impact
+        const deflectedVelX = bulletVelocity.x * cos - bulletVelocity.y * sin
+        const deflectedVelY = bulletVelocity.x * sin + bulletVelocity.y * cos
+
+        this.velocity.x += deflectedVelX * momentumTransfer
+        this.velocity.y += deflectedVelY * momentumTransfer
+
+        // Cap velocity to prevent runaway speed
+        const maxSpeed = 12 // Reduced from 15 - keep it reasonable
+        const currentSpeed = Math.sqrt(this.velocity.x ** 2 + this.velocity.y ** 2)
+        if (currentSpeed > maxSpeed) {
+          const scale = maxSpeed / currentSpeed
+          this.velocity.x *= scale
+          this.velocity.y *= scale
+        }
+      }
+
+      // Flash red when hit but not destroyed
+      const damageRatio = this.health / this.maxHealth
+      this.material.emissive.setHex(0xff0000)
+      this.material.emissiveIntensity = 0.8
+
+      // Reset emissive after a short delay
+      setTimeout(() => {
+        const paletteColors = [
+          0x4A3322, 0x334455, 0x442255, 0x553322, 0x334433,
+          0x442222, 0x335555, 0x554433, 0x444422, 0x442244
+        ]
+        const paletteIndex = Math.min(this.wave - 1, paletteColors.length - 1)
+        this.material.emissive.setHex(paletteColors[paletteIndex])
+        this.material.emissiveIntensity = 0.15
+      }, 100)
+    }
+
+    return this.health <= 0
+  }
+
+  public getHealth(): number {
+    return this.health
+  }
+
+  public getMaxHealth(): number {
+    return this.maxHealth
+  }
+
+  public isDestroyed(): boolean {
+    return this.health <= 0
+  }
+
+  public getType(): EntityType {
+    return 'asteroid'
+  }
+}

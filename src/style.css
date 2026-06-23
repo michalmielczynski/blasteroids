@@ -1,0 +1,533 @@
+:root {
+  font-family: 'Orbitron', system-ui, Avenir, Helvetica, Arial, sans-serif;
+  line-height: 1.5;
+  font-weight: 400;
+
+  color-scheme: light dark;
+  color: rgba(255, 255, 255, 0.87);
+  background-color: #242424;
+
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Ensure full window usage for the game */
+html, body {
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  width: 100%;
+  height: 100%;
+  background-color: #000011;
+}
+
+a {
+  font-weight: 500;
+  color: #646cff;
+  text-decoration: inherit;
+}
+a:hover {
+  color: #535bf2;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  cursor: none; /* Hide cursor during gameplay */
+}
+
+h1 {
+  font-size: 3.2em;
+  line-height: 1.1;
+}
+
+#app {
+  width: 100vw;
+  height: 100vh;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  position: fixed;
+  top: 0;
+  left: 0;
+}
+
+#scene-container {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  position: relative;
+}
+
+/* CRT scanline overlay for retro feel */
+#scene-container::after {
+  content: '';
+  position: absolute;
+  top: 0; left: 0; right: 0; bottom: 0;
+  pointer-events: none;
+  background: repeating-linear-gradient(
+    to bottom,
+    transparent 0px,
+    transparent 2px,
+    rgba(0, 0, 0, 0.08) 2px,
+    rgba(0, 0, 0, 0.08) 4px
+  );
+  z-index: 5;
+}
+
+/* Subtle vignette */
+#scene-container::before {
+  content: '';
+  position: absolute;
+  top: 0; left: 0; right: 0; bottom: 0;
+  pointer-events: none;
+  background: radial-gradient(ellipse at center, transparent 50%, rgba(0, 0, 0, 0.3) 100%);
+  z-index: 6;
+}
+
+#scene-container canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.logo {
+  height: 6em;
+  padding: 1.5em;
+  will-change: filter;
+  transition: filter 300ms;
+}
+.logo:hover {
+  filter: drop-shadow(0 0 2em #646cffaa);
+}
+.logo.vanilla:hover {
+  filter: drop-shadow(0 0 2em #3178c6aa);
+}
+
+.card {
+  padding: 2em;
+}
+
+.read-the-docs {
+  color: #888;
+}
+
+button {
+  border-radius: 8px;
+  border: 1px solid transparent;
+  padding: 0.6em 1.2em;
+  font-size: 1em;
+  font-weight: 500;
+  font-family: inherit;
+  background-color: #1a1a1a;
+  cursor: pointer;
+  transition: border-color 0.25s;
+}
+button:hover {
+  border-color: #646cff;
+}
+button:focus,
+button:focus-visible {
+  outline: 4px auto -webkit-focus-ring-color;
+}
+
+/* Welcome Screen Overlay */
+#welcome-screen {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 100vw;
+  height: 100vh;
+  background: radial-gradient(ellipse at center, rgba(0, 0, 34, 0.95) 0%, rgba(0, 0, 17, 0.98) 100%);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: center;
+  z-index: 1000;
+  cursor: pointer;
+  user-select: none;
+  backdrop-filter: blur(5px);
+  padding: 3em 1em 2em 1em;
+  box-sizing: border-box;
+}
+
+#welcome-screen.hidden {
+  display: none;
+}
+
+.welcome-content {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+}
+
+.welcome-controls {
+  display: flex;
+  gap: 2em;
+  justify-content: center;
+  align-items: center;
+  margin-bottom: 1em;
+  flex-wrap: wrap;
+  opacity: 0.8;
+}
+
+.control-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5em;
+}
+
+.control-key {
+  display: inline-block;
+  min-width: 2.5em;
+  padding: 0.5em 0.8em;
+  font-size: 1.5em;
+  font-weight: bold;
+  color: #00ffff;
+  background: rgba(0, 255, 255, 0.1);
+  border: 2px solid rgba(0, 255, 255, 0.5);
+  border-radius: 8px;
+  text-align: center;
+  box-shadow:
+    0 0 10px rgba(0, 255, 255, 0.3),
+    inset 0 0 5px rgba(0, 255, 255, 0.1);
+  text-shadow: 0 0 5px rgba(0, 255, 255, 0.8);
+}
+
+.control-label {
+  font-size: 0.9em;
+  color: #88ccff;
+  text-shadow: 0 0 5px rgba(136, 204, 255, 0.5);
+  letter-spacing: 0.05em;
+}
+
+.welcome-title {
+  font-size: 6em;
+  font-weight: 900;
+  color: #00ffff;
+  text-shadow:
+    0 0 20px rgba(0, 255, 255, 0.8),
+    0 0 40px rgba(0, 255, 255, 0.6),
+    0 0 60px rgba(0, 255, 255, 0.4),
+    0 0 80px rgba(0, 255, 255, 0.2);
+  margin-bottom: 0.5em;
+  letter-spacing: 0.1em;
+  animation: titlePulse 2s ease-in-out infinite;
+}
+
+.welcome-subtitle {
+  font-size: 2em;
+  color: #88ccff;
+  text-shadow: 0 0 10px rgba(136, 204, 255, 0.6);
+  margin-bottom: 2em;
+  letter-spacing: 0.2em;
+  animation: subtitleBlink 1.5s ease-in-out infinite;
+}
+
+@keyframes titlePulse {
+  0%, 100% {
+    transform: scale(1);
+    text-shadow:
+      0 0 20px rgba(0, 255, 255, 0.8),
+      0 0 40px rgba(0, 255, 255, 0.6),
+      0 0 60px rgba(0, 255, 255, 0.4),
+      0 0 80px rgba(0, 255, 255, 0.2);
+  }
+  50% {
+    transform: scale(1.05);
+    text-shadow:
+      0 0 30px rgba(0, 255, 255, 1),
+      0 0 60px rgba(0, 255, 255, 0.8),
+      0 0 90px rgba(0, 255, 255, 0.6),
+      0 0 120px rgba(0, 255, 255, 0.4);
+  }
+}
+
+@keyframes subtitleBlink {
+  0%, 49%, 100% {
+    opacity: 1;
+  }
+  50%, 99% {
+    opacity: 0.3;
+  }
+}
+
+/* Mobile Responsive Styles */
+@media (max-width: 768px) {
+  .welcome-title {
+    font-size: 3em; /* Reduced from 6em */
+    margin-bottom: 0.3em;
+    letter-spacing: 0.05em;
+  }
+
+  .welcome-subtitle {
+    font-size: 1.2em; /* Reduced from 2em */
+    margin-bottom: 1em;
+    letter-spacing: 0.1em;
+  }
+
+  .welcome-controls {
+    gap: 1em;
+    margin-bottom: 0.5em;
+  }
+
+  .control-key {
+    font-size: 1.2em;
+    padding: 0.4em 0.6em;
+    min-width: 2em;
+  }
+
+  .control-label {
+    font-size: 0.8em;
+  }
+}
+
+@media (max-width: 480px) {
+  .welcome-title {
+    font-size: 2em; /* Even smaller for very small screens */
+    margin-bottom: 0.2em;
+  }
+
+  .welcome-subtitle {
+    font-size: 1em; /* Smaller subtitle */
+    margin-bottom: 0.5em;
+  }
+
+  #welcome-screen {
+    padding: 1em 0.5em;
+  }
+
+  .welcome-controls {
+    gap: 0.8em;
+  }
+
+  .control-key {
+    font-size: 1em;
+    padding: 0.3em 0.5em;
+    min-width: 1.8em;
+  }
+
+  .control-label {
+    font-size: 0.7em;
+  }
+}
+
+/* Portrait orientation adjustments */
+@media (max-height: 600px) and (orientation: portrait) {
+  .welcome-title {
+    font-size: 2.5em;
+    margin-bottom: 0.2em;
+  }
+
+  .welcome-subtitle {
+    font-size: 1em;
+    margin-bottom: 0.5em;
+  }
+
+  #welcome-screen {
+    padding: 1em 0.5em;
+  }
+
+  .welcome-controls {
+    gap: 0.8em;
+    margin-bottom: 0.5em;
+  }
+
+  .control-key {
+    font-size: 1em;
+    padding: 0.3em 0.5em;
+  }
+
+  .control-label {
+    font-size: 0.7em;
+  }
+}
+
+/* Pause Menu Overlay */
+.pause-title {
+  font-size: 4em;
+  font-weight: 900;
+  color: #00ffff;
+  text-shadow:
+    0 0 20px rgba(0, 255, 255, 0.8),
+    0 0 40px rgba(0, 255, 255, 0.6),
+    0 0 60px rgba(0, 255, 255, 0.4);
+  letter-spacing: 0.1em;
+}
+
+.pause-menu-overlay {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 100vw;
+  height: 100vh;
+  background-color: rgba(0, 0, 17, 0.85);
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  z-index: 999;
+  backdrop-filter: blur(3px);
+  opacity: 0;
+  transition: opacity 0.2s ease-in-out;
+}
+
+.pause-menu-overlay.visible {
+  opacity: 1;
+}
+
+.pause-menu-content {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2em;
+}
+
+.pause-menu-buttons {
+  display: flex;
+  flex-direction: column;
+  gap: 1em;
+  align-items: center;
+}
+
+.pause-btn {
+  font-family: 'Orbitron', system-ui, sans-serif;
+  font-size: 1.2em;
+  font-weight: 600;
+  border-radius: 8px;
+  padding: 0.7em 2.5em;
+  cursor: pointer;
+  transition: all 0.2s ease-in-out;
+  letter-spacing: 0.05em;
+}
+
+.pause-btn-resume {
+  color: #00ffff;
+  background-color: rgba(0, 255, 255, 0.1);
+  border: 2px solid #00ffff;
+  text-shadow: 0 0 10px #00ffff;
+  box-shadow: 0 0 15px rgba(0, 255, 255, 0.4), inset 0 0 10px rgba(0, 255, 255, 0.1);
+}
+
+.pause-btn-resume:hover {
+  box-shadow: 0 0 25px rgba(0, 255, 255, 0.8), inset 0 0 15px rgba(0, 255, 255, 0.3);
+  transform: scale(1.05);
+}
+
+.pause-btn-restart {
+  color: #88ccff;
+  background-color: rgba(136, 204, 255, 0.05);
+  border: 2px solid #88ccff;
+  text-shadow: 0 0 10px #88ccff;
+  box-shadow: 0 0 15px rgba(136, 204, 255, 0.4), inset 0 0 10px rgba(136, 204, 255, 0.1);
+}
+
+.pause-btn-restart:hover {
+  box-shadow: 0 0 25px rgba(136, 204, 255, 0.8), inset 0 0 15px rgba(136, 204, 255, 0.3);
+  transform: scale(1.05);
+}
+
+.pause-btn-quit {
+  color: #6688aa;
+  background-color: rgba(102, 136, 170, 0.05);
+  border: 2px solid #6688aa;
+  text-shadow: 0 0 10px #6688aa;
+  box-shadow: 0 0 15px rgba(102, 136, 170, 0.4), inset 0 0 10px rgba(102, 136, 170, 0.1);
+}
+
+.pause-btn-quit:hover {
+  box-shadow: 0 0 25px rgba(102, 136, 170, 0.8), inset 0 0 15px rgba(102, 136, 170, 0.3);
+  transform: scale(1.05);
+}
+
+@media (max-width: 768px) {
+  .pause-title {
+    font-size: 2.5em;
+  }
+
+  .pause-btn {
+    font-size: 1em;
+    padding: 0.6em 2em;
+  }
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color: #213547;
+    background-color: #ffffff;
+  }
+  a:hover {
+    color: #747bff;
+  }
+  button {
+    background-color: #f9f9f9;
+  }
+}
+
+/* Touch Controls */
+.touch-controls-container {
+  display: none;
+  touch-action: none;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.touch-joystick-base {
+  width: 80px;
+  height: 80px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.3);
+  position: relative;
+}
+
+.touch-joystick-knob {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: rgba(0, 255, 255, 0.4);
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+}
+
+.touch-fire-btn {
+  width: 70px;
+  height: 70px;
+  border-radius: 50%;
+  border: 3px solid rgba(255, 100, 100, 0.5);
+  background: transparent;
+}
+
+.touch-fire-btn.active {
+  background: rgba(255, 100, 100, 0.4);
+}
+
+.touch-pause-btn {
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  border: 2px solid rgba(255, 255, 255, 0.3);
+  background: transparent;
+  color: white;
+  font-size: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+@media (max-width: 768px) {
+  .touch-controls-container {
+    display: flex !important;
+  }
+}
