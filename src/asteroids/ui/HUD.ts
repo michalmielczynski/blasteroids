@@ -228,31 +228,46 @@ export class HUD {
     this.levelInfoElement.style.opacity = '0.85' // Slightly more visible
   }
 
-  public showGameOver(score: number, isHighScore: boolean = false) {
-    const t = this.i18n.getTranslations()
-    let html = `${t.hud.gameOver}<br>`
-    if (isHighScore) {
-      html += `<span style="color: #ffd700; font-size: clamp(16px, 3vw, 24px);">${t.highscores.title}</span><br>`
+  public showGameOver(score: number, isHighScore: boolean = false, scores?: Array<{name: string, score: number, date: string}>) {
+      const t = this.i18n.getTranslations()
+      let html = `${t.hud.gameOver}<br>`
+      if (isHighScore) {
+        html += `<span style="color: #ffd700; font-size: clamp(16px, 3vw, 24px);">${t.highscores.title}</span><br>`
+      }
+      html += `${t.hud.finalScore}: ${score.toString().padStart(5, '0')}<br>`
+
+      // Hall of Fame table
+      if (scores && scores.length > 0) {
+        const medalEmojis = ['🥇', '🥈', '🥉']
+        html += `<span style="color: #ffd700; font-size: clamp(14px, 2.5vw, 20px); margin-top: clamp(10px, 2vh, 20px); display:inline-block;">${t.highscores.hallOfFame}</span><br>`
+        html += `<table style="margin-top: 8px; font-family: 'Orbitron', sans-serif; font-size: clamp(10px, 2vw, 14px); border-collapse: collapse;">`
+        for (let i = 0; i < scores.length; i++) {
+          const s = scores[i]
+          const rankLabel = i < 3 ? medalEmojis[i] : `${i + 1}`
+          const color = i === 0 ? '#ffd700' : i === 1 ? '#c0c0c0' : i === 2 ? '#cd7f32' : '#ffffff'
+          html += `<tr style="color: ${color};"><td style="padding: 2px 12px 2px 4px; text-align:center;">${rankLabel}</td><td style="padding: 2px 8px;">${s.name}</td><td style="padding: 2px 4px 2px 8px; text-align:right;">${s.score.toString().padStart(5, '0')}</td></tr>`
+        }
+        html += `</table>`
+      }
+
+      html += `<span style="font-size: clamp(16px, 3vw, 24px); margin-top: clamp(10px, 2vh, 20px); display:inline-block;">${t.hud.clickToRestart}</span>`
+      this.gameOverElement.innerHTML = html
+      this.gameOverElement.style.display = 'block'
+      this.gameOverElement.style.cursor = 'pointer'
+
+      // Remove any existing click listeners to avoid duplicates
+      if (this.restartHandler) {
+        this.gameOverElement.removeEventListener('click', this.restartHandler)
+      }
+
+      // Create restart handler
+      this.restartHandler = () => {
+        location.reload()
+      }
+
+      // Add click listener to the entire game over element
+      this.gameOverElement.addEventListener('click', this.restartHandler)
     }
-    html += `${t.hud.finalScore}: ${score.toString().padStart(5, '0')}<br>`
-    html += `<span style="font-size: clamp(16px, 3vw, 24px);">${t.hud.clickToRestart}</span>`
-    this.gameOverElement.innerHTML = html
-    this.gameOverElement.style.display = 'block'
-    this.gameOverElement.style.cursor = 'pointer'
-    
-    // Remove any existing click listeners to avoid duplicates
-    if (this.restartHandler) {
-      this.gameOverElement.removeEventListener('click', this.restartHandler)
-    }
-    
-    // Create restart handler
-    this.restartHandler = () => {
-      location.reload()
-    }
-    
-    // Add click listener to the entire game over element
-    this.gameOverElement.addEventListener('click', this.restartHandler)
-  }
 
   public updateHighScoreDisplay(scores: Array<{name: string, score: number, date: string}>) {
     const t = this.i18n.getTranslations()

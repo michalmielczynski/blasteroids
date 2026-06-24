@@ -2854,7 +2854,8 @@ export class Game {
   private triggerGameOver(): void {
     this.gameOver = true
     const isHighScore = this.highScoreManager.save(this.score)
-    this.hud.showGameOver(this.score, isHighScore)
+    const topScores = this.highScoreManager.getTopScores()
+    this.hud.showGameOver(this.score, isHighScore, topScores)
   }
 
   private clearLevel() {
@@ -3018,7 +3019,7 @@ export class Game {
 
     if (this.lives <= 0) {
       this.gameOver = true
-      this.hud.showGameOver(this.score)
+      this.hud.showGameOver(this.score, false, this.highScoreManager.getTopScores())
     } else {
       // Reset ship position and play respawn sound
       this.ship.reset()
@@ -3086,7 +3087,7 @@ export class Game {
 
         if (this.lives <= 0) {
           this.gameOver = true
-          this.hud.showGameOver(this.score)
+          this.hud.showGameOver(this.score, false, this.highScoreManager.getTopScores())
         } else {
           // Reset ship position and play respawn sound
           this.ship.reset()
@@ -4059,7 +4060,7 @@ export class Game {
 
     if (this.lives <= 0) {
       this.gameOver = true
-      this.hud.showGameOver(this.score)
+      this.hud.showGameOver(this.score, false, this.highScoreManager.getTopScores())
     } else {
       this.ship.reset()
       const respawnTimer = setTimeout(() => {

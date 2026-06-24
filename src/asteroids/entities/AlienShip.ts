@@ -149,6 +149,8 @@ export class AlienShip extends Entity {
     group.userData.domeMaterial = domeMaterial
 
     this.mesh = group
+    // Disable frustum culling: objects may spawn at playfield edges (80x60) while camera viewport is much smaller (30x20) — they'd never render until moving into view
+    this.mesh.frustumCulled = false
     this.mesh.position.copy(this.position)
   }
 

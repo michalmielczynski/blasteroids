@@ -284,6 +284,7 @@ export class AlienCommandShip extends Entity {
     group.userData.legMaterials = legs.map(l => l.material as THREE.MeshPhongMaterial)
     
     this.mesh = group
+    this.mesh.frustumCulled = false
     this.mesh.position.copy(this.position)
   }
 

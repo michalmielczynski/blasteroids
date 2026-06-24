@@ -93,6 +93,8 @@ export const pl: Translations = {
     enterName: 'WPISZ SWOJE IMIE',
     save: 'ZAPISZ',
     topScores: 'NAJWYŻSZY WYNIK',
+    hallOfFame: 'HALL OF FAME',
+    rank: '#',
   },
 
   // Pause menu

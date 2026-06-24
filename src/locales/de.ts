@@ -93,6 +93,8 @@ export const de: Translations = {
     enterName: 'NAMEN EINGEBEN',
     save: 'SPEICHERN',
     topScores: 'BESTER SCORE',
+    hallOfFame: 'HOF DER BERÜHMTHEIT',
+    rank: '#',
   },
 
   // Pause menu

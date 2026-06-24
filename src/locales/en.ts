@@ -91,6 +91,8 @@ export const en = {
     enterName: 'ENTER YOUR NAME',
     save: 'SAVE',
     topScores: 'TOP SCORE',
+    hallOfFame: 'HALL OF FAME',
+    rank: '#',
   },
 
   // Pause menu
@@ -189,6 +191,8 @@ export type Translations = {
     enterName: string
     save: string
     topScores: string
+    hallOfFame: string
+    rank: string
   }
   pauseMenu: {
     title: string

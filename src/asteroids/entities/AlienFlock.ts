@@ -723,6 +723,7 @@ export class AlienFlock extends Entity {
     group.add(glowRing)
 
     this.mesh = group
+    this.mesh.frustumCulled = false
     this.mesh.position.copy(this.position)
     this.mesh.rotation.z = -Math.PI / 2
   }
