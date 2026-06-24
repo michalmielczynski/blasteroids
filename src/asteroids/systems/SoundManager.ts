@@ -303,80 +303,118 @@ export class SoundManager {
     }, duration * 1000 + 50);
   }
 
-  // Play deep bomb boom sound - much deeper and longer than regular explosion
+  // Deadly torpedo launch — buzzing hum, no pitch sweep (not water-drop)
   public playBombBoom(): void {
     if (this.audioContext.state === 'suspended') {
       this.audioContext.resume();
     }
 
     const now = this.audioContext.currentTime;
-    const duration = 1.2; // Longer than regular explosion
+    const duration = 0.45;
 
-    // Create very low frequency rumble
-    const deepOsc = this.audioContext.createOscillator();
-    const deepGain = this.audioContext.createGain();
+    // Constant sawtooth + lowpass — buzz, not boop
+    const osc1 = this.audioContext.createOscillator();
+    const filter = this.audioContext.createBiquadFilter();
+    const gainNode = this.audioContext.createGain();
 
-    deepOsc.type = 'sine';
-    deepOsc.frequency.setValueAtTime(35, now); // Very deep sub-bass
-    deepOsc.frequency.exponentialRampToValueAtTime(15, now + duration);
+    osc1.type = 'sawtooth';
+    osc1.frequency.setValueAtTime(120, now); // Constant — slightly lower than freeze
 
-    deepGain.gain.setValueAtTime(1.0, now); // Much louder than regular explosion
-    deepGain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+    filter.type = 'lowpass';
+    filter.frequency.value = 300;
+    filter.Q.value = 2.5;
 
-    deepOsc.connect(deepGain);
-    deepGain.connect(this.sfxGain);
+    // LFO on gain for pulsing buzz
+    const lfo = this.audioContext.createOscillator();
+    const lfoGain = this.audioContext.createGain();
+    lfo.type = 'sine';
+    lfo.frequency.value = 6; // Slightly slower pulse — darker feel
+    lfoGain.gain.value = 0.12;
+    lfo.connect(lfoGain);
+    lfoGain.connect(gainNode.gain);
 
-    // Add mid-bass layer for body
-    const midOsc = this.audioContext.createOscillator();
-    const midGain = this.audioContext.createGain();
+    gainNode.gain.setValueAtTime(0.3, now);
+    gainNode.gain.exponentialRampToValueAtTime(0.001, now + duration);
 
-    midOsc.type = 'triangle';
-    midOsc.frequency.setValueAtTime(80, now);
-    midOsc.frequency.exponentialRampToValueAtTime(30, now + duration * 0.8);
+    osc1.connect(filter);
+    filter.connect(gainNode);
+    gainNode.connect(this.sfxGain);
 
-    midGain.gain.setValueAtTime(0.7, now);
-    midGain.gain.exponentialRampToValueAtTime(0.001, now + duration * 0.8);
+    osc1.start(now);
+    lfo.start(now);
+    osc1.stop(now + duration);
+    lfo.stop(now + duration);
 
-    midOsc.connect(midGain);
-    midGain.connect(this.sfxGain);
+    this.activeSources.add(osc1);
+    this.activeSources.add(lfo);
 
-    // Create filtered noise for explosion character
-    const noiseBuffer = this.createNoiseBuffer(duration);
-    const noiseSource = this.audioContext.createBufferSource();
-    noiseSource.buffer = noiseBuffer;
-
-    const lowPassFilter = this.audioContext.createBiquadFilter();
-    lowPassFilter.type = 'lowpass';
-    lowPassFilter.frequency.setValueAtTime(3000, now);
-    lowPassFilter.frequency.exponentialRampToValueAtTime(80, now + duration);
-    lowPassFilter.Q.value = 0.5;
-
-    const noiseGain = this.audioContext.createGain();
-    noiseGain.gain.setValueAtTime(0.5, now);
-    noiseGain.gain.exponentialRampToValueAtTime(0.001, now + duration);
-
-    noiseSource.connect(lowPassFilter);
-    lowPassFilter.connect(noiseGain);
-    noiseGain.connect(this.sfxGain);
-
-    // Start all sources
-    noiseSource.start(now);
-    noiseSource.stop(now + duration);
-    deepOsc.start(now);
-    deepOsc.stop(now + duration);
-    midOsc.start(now);
-    midOsc.stop(now + duration);
-
-    this.activeSources.add(noiseSource);
-    this.activeSources.add(deepOsc);
-    this.activeSources.add(midOsc);
-
-    // Cleanup
     this.trackedSetTimeout(() => {
-      this.activeSources.delete(noiseSource);
-      this.activeSources.delete(deepOsc);
-      this.activeSources.delete(midOsc);
-    }, duration * 1000 + 100);
+      this.activeSources.delete(osc1);
+      this.activeSources.delete(lfo);
+    }, duration * 1000 + 50);
+  }
+
+  // Torpedo launch buzz — parameterized per type (based on playBombBoom)
+  public playTorpedo(type: 'deadly' | 'fireFreeze' | 'thrustFreeze'): void {
+    if (this.audioContext.state === 'suspended') {
+      this.audioContext.resume();
+    }
+
+    const now = this.audioContext.currentTime;
+    const duration = 0.45;
+
+    // Per-type parameters — subtle variants of the same buzz
+    let oscFreq: number, filterFreq: number, lfoFreq: number, lfoDepth: number
+    switch (type) {
+      case 'deadly':        // Dark, steady buzz — baseline
+        oscFreq = 120; filterFreq = 300; lfoFreq = 6; lfoDepth = 0.12
+        break
+      case 'fireFreeze':    // Brighter, faster pulse — icy crackle feel
+        oscFreq = 145; filterFreq = 400; lfoFreq = 9; lfoDepth = 0.18
+        break
+      case 'thrustFreeze':  // Slower wobble — motor-stutter feel
+        oscFreq = 130; filterFreq = 340; lfoFreq = 4; lfoDepth = 0.2
+        break
+    }
+
+    const osc1 = this.audioContext.createOscillator();
+    const filter = this.audioContext.createBiquadFilter();
+    const gainNode = this.audioContext.createGain();
+
+    osc1.type = 'sawtooth';
+    osc1.frequency.setValueAtTime(oscFreq, now);
+
+    filter.type = 'lowpass';
+    filter.frequency.value = filterFreq;
+    filter.Q.value = 2.5;
+
+    const lfo = this.audioContext.createOscillator();
+    const lfoGain = this.audioContext.createGain();
+    lfo.type = 'sine';
+    lfo.frequency.value = lfoFreq;
+    lfoGain.gain.value = lfoDepth;
+    lfo.connect(lfoGain);
+    lfoGain.connect(gainNode.gain);
+
+    gainNode.gain.setValueAtTime(0.3, now);
+    gainNode.gain.exponentialRampToValueAtTime(0.001, now + duration);
+
+    osc1.connect(filter);
+    filter.connect(gainNode);
+    gainNode.connect(this.sfxGain);
+
+    osc1.start(now);
+    lfo.start(now);
+    osc1.stop(now + duration);
+    lfo.stop(now + duration);
+
+    this.activeSources.add(osc1);
+    this.activeSources.add(lfo);
+
+    this.trackedSetTimeout(() => {
+      this.activeSources.delete(osc1);
+      this.activeSources.delete(lfo);
+    }, duration * 1000 + 50);
   }
 
   // Play rich explosion sound with white noise and sub-bass
@@ -1630,6 +1668,243 @@ export class SoundManager {
       this.activeSources.delete(lfo);
       this.activeSources.delete(highOsc);
     }, duration * 1000 + 100);
+  }
+
+  // Torpedo launch — buzzing hum, no pitch sweep (not water-drop)
+  public playFreezeWarning(): void {
+    if (this.audioContext.state === 'suspended') {
+      this.audioContext.resume();
+    }
+
+    const now = this.audioContext.currentTime;
+    const duration = 0.5;
+
+    // Constant low sawtooth through lowpass — buzzy hum character
+    const osc1 = this.audioContext.createOscillator();
+    const filter = this.audioContext.createBiquadFilter();
+    const gainNode = this.audioContext.createGain();
+
+    osc1.type = 'sawtooth';
+    osc1.frequency.setValueAtTime(140, now); // Constant pitch — no sweep
+
+    filter.type = 'lowpass';
+    filter.frequency.value = 350;
+    filter.Q.value = 2;
+
+    // LFO on gain for pulsing buzz (bee-like)
+    const lfo = this.audioContext.createOscillator();
+    const lfoGain = this.audioContext.createGain();
+    lfo.type = 'sine';
+    lfo.frequency.value = 8; // Slow pulse, not alarm-y fast
+    lfoGain.gain.value = 0.15;
+    lfo.connect(lfoGain);
+    lfoGain.connect(gainNode.gain);
+
+    gainNode.gain.setValueAtTime(0.25, now);
+    gainNode.gain.exponentialRampToValueAtTime(0.001, now + duration);
+
+    osc1.connect(filter);
+    filter.connect(gainNode);
+    gainNode.connect(this.sfxGain);
+
+    osc1.start(now);
+    lfo.start(now);
+    osc1.stop(now + duration);
+    lfo.stop(now + duration);
+
+    this.activeSources.add(osc1);
+    this.activeSources.add(lfo);
+
+    this.trackedSetTimeout(() => {
+      this.activeSources.delete(osc1);
+      this.activeSources.delete(lfo);
+    }, duration * 1000 + 50);
+  }
+
+  // Freeze hit sound - icy shattering effect with deep rumble
+  public playFreezeHit(): void {
+    if (this.audioContext.state === 'suspended') {
+      this.audioContext.resume();
+    }
+
+    const now = this.audioContext.currentTime;
+    const duration = 0.8;
+
+    // Icy crystal shatter - high frequency burst
+    const osc1 = this.audioContext.createOscillator();
+    const osc2 = this.audioContext.createOscillator();
+    const gainNode = this.audioContext.createGain();
+    const filter = this.audioContext.createBiquadFilter();
+
+    osc1.type = 'sawtooth';
+    osc2.type = 'square';
+
+    // High pitch crash descending rapidly (ice cracking)
+    osc1.frequency.setValueAtTime(2400, now);
+    osc1.frequency.exponentialRampToValueAtTime(200, now + duration * 0.3);
+    osc1.frequency.setValueAtTime(200, now + duration * 0.3);
+    osc1.frequency.exponentialRampToValueAtTime(80, now + duration);
+
+    osc2.frequency.setValueAtTime(3600, now);
+    osc2.frequency.exponentialRampToValueAtTime(400, now + duration * 0.25);
+    osc2.frequency.setValueAtTime(400, now + duration * 0.25);
+    osc2.frequency.exponentialRampToValueAtTime(120, now + duration);
+
+    // Lowpass filter that closes (muffled freeze effect)
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(4000, now);
+    filter.frequency.exponentialRampToValueAtTime(300, now + duration * 0.5);
+    filter.Q.value = 5;
+
+    gainNode.gain.setValueAtTime(0.5, now);
+    gainNode.gain.exponentialRampToValueAtTime(0.001, now + duration);
+
+    osc1.connect(filter);
+    osc2.connect(filter);
+    filter.connect(gainNode);
+    gainNode.connect(this.sfxGain);
+
+    osc1.start(now);
+    osc2.start(now);
+    osc1.stop(now + duration);
+    osc2.stop(now + duration);
+
+    this.activeSources.add(osc1);
+    this.activeSources.add(osc2);
+
+    this.trackedSetTimeout(() => {
+      this.activeSources.delete(osc1);
+      this.activeSources.delete(osc2);
+    }, duration * 1000 + 50);
+  }
+
+  // Happy pickup sound for rapid fire powerup - fast ascending arpeggio
+  public playRapidFirePickup(): void {
+    if (this.audioContext.state === 'suspended') {
+      this.audioContext.resume();
+    }
+
+    const now = this.audioContext.currentTime;
+
+    // Fast ascending notes — energetic, like rapid fire itself
+    const notes = [523, 659, 784, 1047]; // C5, E5, G5, C6
+    notes.forEach((freq, i) => {
+      const osc = this.audioContext.createOscillator();
+      const gain = this.audioContext.createGain();
+
+      osc.type = 'square';
+      osc.frequency.value = freq;
+
+      const t = now + i * 0.06;
+      gain.gain.setValueAtTime(0, t);
+      gain.gain.linearRampToValueAtTime(0.15, t + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.15);
+
+      osc.connect(gain);
+      gain.connect(this.sfxGain);
+      osc.start(t);
+      osc.stop(t + 0.15);
+      this.activeSources.add(osc);
+
+      this.trackedSetTimeout(() => this.activeSources.delete(osc), (i * 0.06 + 0.15) * 1000 + 50);
+    });
+  }
+
+  // Happy pickup sound for spread shot powerup - wide chord fanfare
+  public playSpreadShotPickup(): void {
+    if (this.audioContext.state === 'suspended') {
+      this.audioContext.resume();
+    }
+
+    const now = this.audioContext.currentTime;
+
+    // Wide triad chord — "spreads" across frequencies like the bullets
+    const notes = [392, 494, 587, 784]; // G4, B4, D5, G5
+    notes.forEach((freq, i) => {
+      const osc = this.audioContext.createOscillator();
+      const gain = this.audioContext.createGain();
+
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+
+      // Staggered start like bullets fanning out
+      const t = now + i * 0.04;
+      gain.gain.setValueAtTime(0, t);
+      gain.gain.linearRampToValueAtTime(0.12, t + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.4);
+
+      osc.connect(gain);
+      gain.connect(this.sfxGain);
+      osc.start(t);
+      osc.stop(t + 0.4);
+      this.activeSources.add(osc);
+
+      this.trackedSetTimeout(() => this.activeSources.delete(osc), (i * 0.04 + 0.4) * 1000 + 50);
+    });
+
+    // Sparkle on top
+    const sparkle = this.audioContext.createOscillator();
+    const sparkleGain = this.audioContext.createGain();
+    sparkle.type = 'triangle';
+    sparkle.frequency.value = 1600;
+    sparkleGain.gain.setValueAtTime(0, now + 0.15);
+    sparkleGain.gain.linearRampToValueAtTime(0.08, now + 0.17);
+    sparkleGain.gain.exponentialRampToValueAtTime(0.001, now + 0.5);
+    sparkle.connect(sparkleGain);
+    sparkleGain.connect(this.sfxGain);
+    sparkle.start(now + 0.15);
+    sparkle.stop(now + 0.5);
+    this.activeSources.add(sparkle);
+
+    this.trackedSetTimeout(() => this.activeSources.delete(sparkle), 550);
+  }
+
+  // Happy pickup sound for long range powerup - soaring ascending tone
+  public playLongRangePickup(): void {
+    if (this.audioContext.state === 'suspended') {
+      this.audioContext.resume();
+    }
+
+    const now = this.audioContext.currentTime;
+
+    // Soaring single note that climbs high — like a bullet going far
+    const osc = this.audioContext.createOscillator();
+    const gain = this.audioContext.createGain();
+    const vibrato = this.audioContext.createOscillator();
+    const vibratoGain = this.audioContext.createGain();
+
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(400, now);
+    osc.frequency.exponentialRampToValueAtTime(1200, now + 0.3);
+    osc.frequency.exponentialRampToValueAtTime(800, now + 0.6);
+
+    // Gentle vibrato for warmth
+    vibrato.type = 'sine';
+    vibrato.frequency.value = 6;
+    vibratoGain.gain.value = 15;
+    vibrato.connect(vibratoGain);
+    vibratoGain.connect(osc.frequency);
+
+    gain.gain.setValueAtTime(0, now);
+    gain.gain.linearRampToValueAtTime(0.2, now + 0.05);
+    gain.gain.setValueAtTime(0.2, now + 0.25);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.6);
+
+    osc.connect(gain);
+    gain.connect(this.sfxGain);
+
+    osc.start(now);
+    vibrato.start(now);
+    osc.stop(now + 0.6);
+    vibrato.stop(now + 0.6);
+
+    this.activeSources.add(osc);
+    this.activeSources.add(vibrato);
+
+    this.trackedSetTimeout(() => {
+      this.activeSources.delete(osc);
+      this.activeSources.delete(vibrato);
+    }, 650);
   }
 
   // Load and play MP3 background music from public folder

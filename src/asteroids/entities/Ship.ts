@@ -520,7 +520,7 @@ export class Ship extends Entity {
         // Rear bullets fire backward (opposite rotation)
         const rearRotation = this.rotation + Math.PI
 
-        // Rear bullets: 1/2 speed (7.5 vs 15), smaller size, 1/2 range
+        // Rear bullets: 1/2 speed, smaller base size, but grow with firepower buildups
         // Red color to distinguish from forward shots
         const bullet = new Bullet()
         bullet.activate(
@@ -530,11 +530,8 @@ export class Ship extends Entity {
           0, // No long range level
           7.5, // Half speed
           0, // No range buildups applied
-          0 // No firepower buildups applied
+          this.getEffectiveFirepower() // Apply firepower buildups so rear bullets grow too
         )
-
-        // Rear bullets are smaller and have half range
-        bullet.setRadius(0.06) // Half the new base initial size (0.12 / 2)
 
         // Add ship's velocity to bullet's velocity
         bullet.setVelocity(bullet.getVelocity().add(this.velocity))

@@ -45,6 +45,9 @@ export class Torpedo extends Entity {
     if (!this.mesh) {
       this.createMesh(color)
     } else {
+      // Force visibility on (deactivate() sets it to false, must restore)
+      this.mesh.visible = true
+
       const innerSphereColor = this.getInnerSphereColor()
       this.material.color.setHex(innerSphereColor)
       this.material.emissive.setHex(innerSphereColor)

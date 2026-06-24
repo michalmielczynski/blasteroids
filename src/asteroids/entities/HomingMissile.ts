@@ -41,6 +41,8 @@ export class HomingMissile extends Entity {
     if (!this.mesh) {
       this.createMesh()
     } else {
+      // Force visibility on (deactivate() sets it to false, must restore)
+      this.mesh.visible = true
       if (this.mesh instanceof THREE.Group) {
         this.mesh.position.copy(this.position)
         this.mesh.rotation.z = this.rotation

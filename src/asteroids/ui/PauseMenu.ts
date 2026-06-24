@@ -100,6 +100,11 @@ export class PauseMenu {
     buttonsContainer.appendChild(restartBtn)
     buttonsContainer.appendChild(quitBtn)
 
+    // Attach click handlers immediately using stored callbacks
+    resumeBtn.addEventListener('click', () => this.resumeCallback?.())
+    restartBtn.addEventListener('click', () => this.restartCallback?.())
+    quitBtn.addEventListener('click', () => this.quitCallback?.())
+
     content.appendChild(title)
     content.appendChild(buttonsContainer)
     overlay.appendChild(content)
@@ -111,11 +116,6 @@ export class PauseMenu {
     requestAnimationFrame(() => {
       overlay.style.opacity = '1'
     })
-
-    // Store button references and callbacks
-    ;(overlay as any)._resumeBtn = resumeBtn
-    ;(overlay as any)._restartBtn = restartBtn
-    ;(overlay as any)._quitBtn = quitBtn
   }
 
   hide(): void {
@@ -127,33 +127,6 @@ export class PauseMenu {
           this.overlay = null
         }
       }, 200)
-    }
-  }
-
-  onResume(callback: () => void): void {
-    this.resumeCallback = callback
-    if (!this.overlay) return
-    const btn = (this.overlay as any)._resumeBtn as HTMLButtonElement | undefined
-    if (btn) {
-      btn.addEventListener('click', () => this.resumeCallback?.())
-    }
-  }
-
-  onRestart(callback: () => void): void {
-    this.restartCallback = callback
-    if (!this.overlay) return
-    const btn = (this.overlay as any)._restartBtn as HTMLButtonElement | undefined
-    if (btn) {
-      btn.addEventListener('click', () => this.restartCallback?.())
-    }
-  }
-
-  onQuit(callback: () => void): void {
-    this.quitCallback = callback
-    if (!this.overlay) return
-    const btn = (this.overlay as any)._quitBtn as HTMLButtonElement | undefined
-    if (btn) {
-      btn.addEventListener('click', () => this.quitCallback?.())
     }
   }
 
@@ -173,19 +146,5 @@ export class PauseMenu {
     this.resumeCallback = resume
     this.restartCallback = restart
     this.quitCallback = quit
-    if (!this.overlay) return
-    const resumeBtn = (this.overlay as any)._resumeBtn as HTMLButtonElement | undefined
-    const restartBtn = (this.overlay as any)._restartBtn as HTMLButtonElement | undefined
-    const quitBtn = (this.overlay as any)._quitBtn as HTMLButtonElement | undefined
-
-    if (resumeBtn) {
-      resumeBtn.addEventListener('click', () => this.resumeCallback?.())
-    }
-    if (restartBtn) {
-      restartBtn.addEventListener('click', () => this.restartCallback?.())
-    }
-    if (quitBtn) {
-      quitBtn.addEventListener('click', () => this.quitCallback?.())
-    }
   }
 }

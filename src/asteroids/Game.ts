@@ -539,31 +539,23 @@ export class Game {
       const waveScale = Math.min(1.0 + (asteroidEffectiveWave - 1) * 0.2, 3.0)
       const safeDistance = 12 * waveScale // Scales with asteroid difficulty
 
+      // Stagger asteroid spawning over ~10 seconds to avoid FPS spike
+      const staggerDuration = Math.min(asteroidCount * 600, 10000) // ~600ms per asteroid, up to 10s total
+      const spawnInterval = staggerDuration / asteroidCount
+
       for (let i = 0; i < asteroidCount; i++) {
-        // Create asteroid away from ship and keep a margin from the playfield edges
-        const edgeMargin = 5 // units away from each border
-        let position: THREE.Vector3
-        do {
-          position = new THREE.Vector3(
-            (Math.random() - 0.5) * bounds.width,
-            (Math.random() - 0.5) * bounds.height,
-            0
-          )
-        } while (
-          position.distanceTo(this.ship.getPosition()) < safeDistance ||
-          Math.abs(position.x) > bounds.width / 2 - edgeMargin ||
-          Math.abs(position.y) > bounds.height / 2 - edgeMargin
-        )
+        const delay = i * spawnInterval
 
-        // Pass wave number for size scaling
-        // Start with xlarge asteroids for maximum splitting progression
-        const asteroid = new Asteroid('xlarge', position, this.wave, false)
-
-        // Enable warp-in effect for new wave (zoom in from deep space)
-        asteroid.enableWarpIn()
-
-        this.asteroids.push(asteroid)
-        this.scene.add(asteroid.getMesh())
+        if (delay > 0) {
+          const timer = setTimeout(() => {
+            this.activeTimeouts.delete(timer as any)
+            this.spawnSingleAsteroid(bounds, safeDistance)
+          }, delay)
+          this.activeTimeouts.add(timer as any)
+        } else {
+          // Spawn first one immediately for instant visual feedback
+          this.spawnSingleAsteroid(bounds, safeDistance)
+        }
       }
     }
 
@@ -595,6 +587,27 @@ export class Game {
         }
       }
     }
+  }
+
+  private spawnSingleAsteroid(bounds: { width: number; height: number }, safeDistance: number): void {
+    const edgeMargin = 5
+    let position: THREE.Vector3
+    do {
+      position = new THREE.Vector3(
+        (Math.random() - 0.5) * bounds.width,
+        (Math.random() - 0.5) * bounds.height,
+        0
+      )
+    } while (
+      position.distanceTo(this.ship.getPosition()) < safeDistance ||
+      Math.abs(position.x) > bounds.width / 2 - edgeMargin ||
+      Math.abs(position.y) > bounds.height / 2 - edgeMargin
+    )
+
+    const asteroid = new Asteroid('xlarge', position, this.wave, false)
+    asteroid.enableWarpIn()
+    this.asteroids.push(asteroid)
+    this.scene.add(asteroid.getMesh())
   }
 
   private spawnBoss() {
@@ -1507,8 +1520,9 @@ export class Game {
         if (torpedo) {
           this.torpedos.push(torpedo)
           this.scene.add(torpedo.getMesh())
-          // Play torpedo launch sound
-          this.soundManager.playBombBoom() // Deep boom for torpedo launch
+
+          // Play torpedo launch buzz — distinct per type
+          this.soundManager.playTorpedo(torpedo.getTorpedoType())
         }
       }
 
@@ -2312,14 +2326,14 @@ export class Game {
         this.ship.activateRapidFire(duration)
         const rapidLevel = this.ship.getPowerUpLevel('rapidFire')
         this.hud.showPowerUpNotification(`⚡ ${t.powerups.rapidFire}${rapidLevel > 1 ? ` x${rapidLevel}` : ''}!`, '#ff00ff')
-        this.soundManager.playPowerUp()
+        this.soundManager.playRapidFirePickup()
         this.particleSystem.createExplosion(powerUp.getPosition(), 0xff00ff, 15)
         break
       case 'spread':
         this.ship.activateSpreadShot(duration)
         const spreadLevel = this.ship.getPowerUpLevel('spreadShot')
         this.hud.showPowerUpNotification(`🔫 ${t.powerups.spreadShot}${spreadLevel > 1 ? ` x${spreadLevel}` : ''}!`, '#00ff00')
-        this.soundManager.playPowerUp()
+        this.soundManager.playSpreadShotPickup()
         this.particleSystem.createExplosion(powerUp.getPosition(), 0x00ff00, 15)
         break
       case 'bomb':
@@ -2359,7 +2373,7 @@ export class Game {
         this.ship.activateLongRange(duration)
         const longRangeLevel = this.ship.getLongRangeLevel()
         this.hud.showPowerUpNotification(`🎯 ${t.powerups.longRange}${longRangeLevel > 1 ? ` x${longRangeLevel}` : ''}!`, '#ff8800')
-        this.soundManager.playPowerUp()
+        this.soundManager.playLongRangePickup()
         this.particleSystem.createExplosion(powerUp.getPosition(), 0xff8800, 15)
         break
       case 'rotatingWeapon':
@@ -3121,8 +3135,8 @@ export class Game {
       // Create screen shake effect
       this.cameraController.addShake('impact', 0.5)
 
-      // Play hit sound (different from death)
-      this.soundManager.playHit()
+      // Play freeze hit sound
+      this.soundManager.playFreezeHit()
 
       // Show HUD notification
       const t = this.i18n.getTranslations()
@@ -3140,8 +3154,8 @@ export class Game {
       // Create screen shake effect
       this.cameraController.addShake('impact', 0.5)
 
-      // Play hit sound (different from death)
-      this.soundManager.playHit()
+      // Play freeze hit sound
+      this.soundManager.playFreezeHit()
 
       // Show HUD notification
       const t = this.i18n.getTranslations()
