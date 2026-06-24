@@ -530,7 +530,7 @@ export class Ship extends Entity {
           0, // No long range level
           7.5, // Half speed
           0, // No range buildups applied
-          this.getEffectiveFirepower() // Apply firepower buildups so rear bullets grow too
+          Math.round(this.getEffectiveFirepower() * 0.6) // Rear fire grows at ~60% of front bullet scale
         )
 
         // Add ship's velocity to bullet's velocity

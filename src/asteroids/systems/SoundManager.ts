@@ -1946,11 +1946,27 @@ export class SoundManager {
     });
   }
 
-  // Stop background music
+  // Stop background music (resets to beginning)
   public stopBackgroundMusic(): void {
     if (this.backgroundMusic) {
       this.backgroundMusic.pause();
       this.backgroundMusic.currentTime = 0;
+    }
+  }
+
+  // Pause background music at current position (for pause menu)
+  public pauseBackgroundMusic(): void {
+    if (this.backgroundMusic && !this.backgroundMusic.paused) {
+      this.backgroundMusic.pause();
+    }
+  }
+
+  // Resume background music from paused position (for unpause)
+  public resumeBackgroundMusic(): void {
+    if (this.backgroundMusic && this.backgroundMusic.paused) {
+      this.backgroundMusic.play().catch(error => {
+        console.warn('Failed to resume background music:', error);
+      });
     }
   }
 

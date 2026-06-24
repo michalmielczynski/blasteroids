@@ -374,58 +374,25 @@ export class Game {
     // Initialize lastTime to prevent huge deltaTime on first frame
     this.lastTime = performance.now()
 
-    // Handle key events for pause and testing
+    // Handle key events for pause and fullscreen
     window.addEventListener('keydown', (event) => {
       if (event.code === 'KeyP' || event.code === 'Escape') {
         this.togglePause()
       }
-      if (event.code === 'F2') {
-        this.profilingEnabled = !this.profilingEnabled
-        this.profileStats.frameCount = 0
-        const t = this.i18n.getTranslations()
-        this.hud.showPowerUpNotification(
-          `📊 Profiling: ${this.profilingEnabled ? 'ON' : 'OFF'} (F2)`,
-          '#ffff00',
-          1.5
-        )
-      }
-      if (event.code === 'KeyV' && !this.gameOver) {
-        // Test key: Spawn hostile alien (old behavior)
-        this.spawnTestAlien()
-      }
-      if (event.code === 'KeyB' && !this.gameOver && !this.paused) {
-        // Test key: Jump to next boss wave (5, 10, 15, 20...)
-        const nextBossWave = Math.ceil(this.wave / 5) * 5
-        if (nextBossWave === this.wave) {
-          // Already on boss wave, go to next one
-          this.wave = nextBossWave + 5
+      if (event.code === 'KeyF') {
+        const canvas = this.renderer.domElement.parentElement
+        if (!document.fullscreenElement) {
+          canvas?.requestFullscreen()
         } else {
-          this.wave = nextBossWave
+          document.exitFullscreen()
         }
-        // Clear current level and create new one
-        this.clearLevel()
-        this.createAsteroids()
-        this.hud.showPowerUpNotification(`🎯 TEST: Jumped to Wave ${this.wave}`, '#ffff00', 2.0)
       }
-      if (event.code === 'KeyM' && !this.gameOver && !this.paused) {
-        // Test key: Launch homing missile barrage
-        this.launchHomingMissileBarrage()
-        this.hud.showPowerUpNotification('🚀 TEST: HOMING MISSILES!', '#ff0033', 1.5)
-      }
-      if (event.code === 'KeyN' && !this.gameOver && !this.paused) {
-        // Test key: Spawn black hole (moved from 'B' to 'N')
-        this.spawnBlackHole()
-        this.hud.showPowerUpNotification('🌀 TEST: BLACK HOLE SPAWNED!', '#4400ff', 2.0)
-      }
-      if (event.code === 'KeyS' && !this.gameOver && !this.paused) {
-        // Test key: Toggle shield for testing
-        if (this.ship.hasShieldActive()) {
-          this.ship.disableShield()
-          this.hud.showPowerUpNotification('🛡️ SHIELD OFF', '#00ffff', 1.0)
-        } else {
-          this.ship.activateTimedShield(15, 3, this.scene)
-          this.hud.showPowerUpNotification('🛡️ SHIELD ON', '#00ffff', 1.0)
-        }
+    })
+
+    // Hide/show cursor on fullscreen toggle (unless paused)
+    document.addEventListener('fullscreenchange', () => {
+      if (!this.paused) {
+        document.body.style.cursor = document.fullscreenElement ? 'none' : 'default'
       }
     })
 
@@ -447,6 +414,13 @@ export class Game {
     // Resume audio context and play welcome sound
     this.soundManager.resume()
     this.soundManager.playWelcome()
+
+    // Enter fullscreen automatically on game start (user gesture context allows it)
+    const canvas = this.renderer.domElement.parentElement
+    canvas?.requestFullscreen().catch(() => {})
+
+    // Hide cursor in fullscreen
+    document.body.style.cursor = 'none'
 
     // Enable invincibility at game start (longer duration to cover approach animation)
     this.ship.enableInvincibility(7.0) // 2s approach + 5s normal invincibility
@@ -3414,6 +3388,13 @@ export class Game {
 
   public togglePause() {
     this.paused = !this.paused
+
+    // Pause/resume background music
+    if (this.paused) {
+      this.soundManager.pauseBackgroundMusic()
+    } else {
+      this.soundManager.resumeBackgroundMusic()
+    }
 
     // Show cursor when paused, hide when unpaused
     if (this.paused) {
