@@ -3,6 +3,52 @@ import { Entity, type EntityType } from './Entity'
 
 export type AsteroidSize = 'xlarge' | 'large' | 'medium' | 'small' | 'tiny'
 
+// Wave-based color palettes - SUBTLE tinting for visual progression.
+// Hoisted to module scope: building this table per asteroid spawn was pure garbage.
+const WAVE_PALETTES = [
+  { base: 0x7A6A5A, emissive: 0x4A3322 }, // Wave 1: Warm Brown
+  { base: 0x6A7A85, emissive: 0x334455 }, // Wave 2: Ocean Blue
+  { base: 0x7A6A85, emissive: 0x442255 }, // Wave 3: Soft Purple
+  { base: 0x8A6A50, emissive: 0x553322 }, // Wave 4: Dusty Orange
+  { base: 0x6A7A65, emissive: 0x334433 }, // Wave 5: Muted Green
+  { base: 0x7A5555, emissive: 0x442222 }, // Wave 6: Dark Red
+  { base: 0x6A7A7A, emissive: 0x335555 }, // Wave 7: Pale Cyan
+  { base: 0x8A7A60, emissive: 0x554433 }, // Wave 8: Faded Gold
+  { base: 0x7A7A60, emissive: 0x444422 }, // Wave 9: Olive
+  { base: 0x7A6A7A, emissive: 0x442244 }, // Wave 10+: Dusky Magenta
+] as const
+
+// Asteroid silhouette is fully determined by (geometryType, size, wave-scale bucket).
+// Caching shareable BufferGeometries removes per-spawn CPU tessellation + GPU uploads.
+const GEOMETRY_CACHE = new Map<string, THREE.BufferGeometry>()
+
+function getAsteroidGeometry(
+  geometryType: number,
+  radius: number,
+  cacheKey: string
+): THREE.BufferGeometry {
+  const cached = GEOMETRY_CACHE.get(cacheKey)
+  if (cached) return cached
+
+  let geometry: THREE.BufferGeometry
+  switch (geometryType) {
+    case 0:
+      geometry = new THREE.IcosahedronGeometry(radius, 2)
+      break
+    case 1:
+      geometry = new THREE.DodecahedronGeometry(radius, 1)
+      break
+    case 2:
+      geometry = new THREE.OctahedronGeometry(radius, 1)
+      break
+    default:
+      geometry = new THREE.SphereGeometry(radius, 12, 9)
+      break
+  }
+  GEOMETRY_CACHE.set(cacheKey, geometry)
+  return geometry
+}
+
 export class Asteroid extends Entity {
   private size: AsteroidSize
   private rotationSpeed: THREE.Vector3
@@ -23,6 +69,9 @@ export class Asteroid extends Entity {
   private isSplitting: boolean = false // Split animation when breaking
   private splitProgress: number = 0
   private splitDuration: number = 0.15 // 0.15 second split bounce
+  private emissiveHex: number = 0x4A3322 // Resting emissive color for this wave
+  private hitFlashTimer: number = 0 // Replaces the per-hit setTimeout + palette array
+  private animTime: number = 0 // Local clock (avoids a performance.now() call per frame)
 
   constructor(size: AsteroidSize, position: THREE.Vector3, wave: number = 1, enableWarpIn: boolean = false) {
     super()
@@ -127,59 +176,22 @@ export class Asteroid extends Entity {
   private createMesh() {
     // Use improved Three.js primitives with better detail levels
     // Create visual variety through geometry choice and scaling
-    let geometry: THREE.BufferGeometry
-
-    // Different geometries for variety - improved detail levels
     const geometryType = Math.floor(Math.random() * 4)
-    switch (geometryType) {
-      case 0:
-        // Icosahedron - 20 faces, very spherical, higher detail
-        geometry = new THREE.IcosahedronGeometry(this.radius, 2) // Increased detail from 1 to 2
-        break
-      case 1:
-        // Dodecahedron - 12 pentagonal faces, slightly subdivided
-        geometry = new THREE.DodecahedronGeometry(this.radius, 1) // Increased detail from 0 to 1
-        break
-      case 2:
-        // Octahedron - 8 faces, angular, subdivided
-        geometry = new THREE.OctahedronGeometry(this.radius, 1) // Increased detail from 0 to 1
-        break
-      case 3:
-      default:
-        // SphereGeometry with moderate segments for faceted look
-        geometry = new THREE.SphereGeometry(this.radius, 12, 9) // Increased segments from 8,6 to 12,9
-        break
-    }
+
+    // Geometry is identical for (type, size, effective wave) - share cached instances.
+    const effectiveWave = Math.min(1 + Math.floor(this.wave / 2), 11)
+    const geometry = getAsteroidGeometry(
+      geometryType,
+      this.radius,
+      `${geometryType}:${this.size}:${effectiveWave}`
+    )
 
     // No vertex distortion - keep it clean and solid!
 
-    // Wave-based color palettes - SUBTLE tinting for visual progression
-    const wavePalettes = [
-      // Wave 1: Warm Brown - Starting zone
-      { base: 0x7A6A5A, emissive: 0x4A3322, name: 'Warm Brown' },
-      // Wave 2: Cool Gray/Blue - Ocean depths
-      { base: 0x6A7A85, emissive: 0x334455, name: 'Ocean Blue' },
-      // Wave 3: Soft Purple - Twilight zone
-      { base: 0x7A6A85, emissive: 0x442255, name: 'Soft Purple' },
-      // Wave 4: Dusty Orange - Volcanic
-      { base: 0x8A6A50, emissive: 0x553322, name: 'Dusty Orange' },
-      // Wave 5: Muted Green - Alien forest
-      { base: 0x6A7A65, emissive: 0x334433, name: 'Muted Green' },
-      // Wave 6: Dark Red - Danger zone
-      { base: 0x7A5555, emissive: 0x442222, name: 'Dark Red' },
-      // Wave 7: Pale Cyan - Frozen wastes
-      { base: 0x6A7A7A, emissive: 0x335555, name: 'Pale Cyan' },
-      // Wave 8: Faded Gold - Treasure realm
-      { base: 0x8A7A60, emissive: 0x554433, name: 'Faded Gold' },
-      // Wave 9: Olive - Radioactive
-      { base: 0x7A7A60, emissive: 0x444422, name: 'Olive' },
-      // Wave 10+: Dusky Magenta - Void space
-      { base: 0x7A6A7A, emissive: 0x442244, name: 'Dusky Magenta' },
-    ]
-
     // Select palette based on wave (cycle through if wave > 10)
-    const paletteIndex = Math.min(this.wave - 1, wavePalettes.length - 1)
-    const palette = wavePalettes[paletteIndex]
+    const paletteIndex = Math.min(this.wave - 1, WAVE_PALETTES.length - 1)
+    const palette = WAVE_PALETTES[paletteIndex]
+    this.emissiveHex = palette.emissive
 
     // Enhanced color variation using HSL for more natural variations
     const baseColor = new THREE.Color(palette.base)
@@ -291,6 +303,18 @@ export class Asteroid extends Entity {
   }
 
   public update(deltaTime: number, ...args: any[]) {
+    this.animTime += deltaTime
+
+    // Expire the red hit flash (frame-driven instead of a setTimeout closure)
+    if (this.hitFlashTimer > 0) {
+      this.hitFlashTimer -= deltaTime
+      if (this.hitFlashTimer <= 0) {
+        this.hitFlashTimer = 0
+        this.material.emissive.setHex(this.emissiveHex)
+        this.material.emissiveIntensity = 0.15
+      }
+    }
+
     // Handle death animation (fancy effect for smallest rocks)
     if (this.isDying) {
       this.deathProgress += deltaTime / this.deathDuration
@@ -419,8 +443,7 @@ export class Asteroid extends Entity {
     this.mesh.rotation.z += this.rotationSpeed.z * deltaTime
 
     // Subtle pulsing emissive effect
-    const time = performance.now() / 1000
-    const pulse = Math.sin(time * this.pulseSpeed + this.pulseOffset) * 0.5 + 0.5
+    const pulse = Math.sin(this.animTime * this.pulseSpeed + this.pulseOffset) * 0.5 + 0.5
     this.material.emissiveIntensity = 0.1 + pulse * 0.15 // Oscillates between 0.1 and 0.25 (more subtle)
 
     // Update mesh position (x, y only - z is handled by warp animation)
@@ -472,21 +495,12 @@ export class Asteroid extends Entity {
         }
       }
 
-      // Flash red when hit but not destroyed
-      const damageRatio = this.health / this.maxHealth
+      // Flash red when hit but not destroyed.
+      // The revert is handled by a frame-driven timer in update(): no closure,
+      // no palette array literal, and no leaked setTimeout per bullet impact.
       this.material.emissive.setHex(0xff0000)
       this.material.emissiveIntensity = 0.8
-
-      // Reset emissive after a short delay
-      setTimeout(() => {
-        const paletteColors = [
-          0x4A3322, 0x334455, 0x442255, 0x553322, 0x334433,
-          0x442222, 0x335555, 0x554433, 0x444422, 0x442244
-        ]
-        const paletteIndex = Math.min(this.wave - 1, paletteColors.length - 1)
-        this.material.emissive.setHex(paletteColors[paletteIndex])
-        this.material.emissiveIntensity = 0.15
-      }, 100)
+      this.hitFlashTimer = 0.1
     }
 
     return this.health <= 0

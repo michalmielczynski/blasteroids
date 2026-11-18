@@ -1,5 +1,16 @@
 import type { LocalizationManager } from '../../systems/LocalizationManager'
 
+// Pilot names are user input and are rendered inside innerHTML tables.
+// Only called on game over / Hall of Fame builds, never per frame.
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
 export class HUD {
   private scoreElement: HTMLElement
   private livesElement: HTMLElement
@@ -12,8 +23,40 @@ export class HUD {
   private highScoreElement: HTMLElement
   private container: HTMLElement
   private currentWave: number = 1
+  // Change-detection caches: per-frame DOM writes forced a full style+layout
+  // pass every frame (measured 200-400ms under software GL). The HUD now
+  // writes only when the displayed value actually changes.
+  private lastLives: number = -1
+  private lastScoreText: string = ''
+  private lastLevelInfoText: string = ''
+  private lastLevelWave: number = -1
+  private lastLevelRocks: number = -1
+  private lastEffectsHTML: string = ''
+  private lastBossText: string = ''
+  private lastBossColor: string = ''
+  private lastBossVisible: boolean = false
+  private lastScoreValue: number = -1
+  private lastScoreUpdate: number = 0
+  private lastEffectsBuild: number = 0
+  private lastEffectsSize: number = -1
   private i18n: LocalizationManager
   private restartHandler: (() => void) | undefined
+  private notificationTimer: ReturnType<typeof setTimeout> | undefined
+  // Pending steps of the level-announcement animation (pulse, fade-out).
+  private readonly announcementTimers: ReturnType<typeof setTimeout>[] = []
+  // Running Web Animations for the level announcement. Cancelling an animation
+  // is a synchronous restart that does NOT need a forced layout read, unlike
+  // the CSS-transition version this replaced (see showLevelAnnouncement).
+  private readonly announcementAnimations: Animation[] = []
+  private lastGameOverHTML: string = ''
+  private gameOverShown: boolean = false
+  // Raw boss-health inputs last rendered. These gate the per-frame bar string
+  // build (the DOM write was already gated on the text; the string was not).
+  private lastBossHealth: number = -1
+  private lastBossMaxHealth: number = -1
+  private lastBossPhase: number = -1
+  private lastBossShieldHits: number = -1
+  private lastBossHasShield: boolean = false
 
   // Wave-based color palettes matching asteroids
   private readonly wavePalettes = [
@@ -187,6 +230,15 @@ export class HUD {
   }
 
   public update(score: number, lives: number, wave: number, asteroidsRemaining: number) {
+    // A pause-menu restart starts a fresh run while the previous game-over
+    // panel is still on screen (nothing else hides it); clear it as soon as
+    // update() runs again, i.e. the game is actually being played.
+    if (this.gameOverShown && lives > 0) {
+      this.gameOverShown = false
+      this.lastGameOverHTML = ''
+      this.gameOverElement.style.display = 'none'
+    }
+
     const t = this.i18n.getTranslations()
 
     // Track wave changes to update colors
@@ -195,18 +247,49 @@ export class HUD {
       this.updateColors()
     }
 
-    // Update score display
-    this.scoreElement.textContent = `${t.hud.score}: ${score.toString().padStart(5, '0')}`
-
-    // Update lives display
-    let livesText = `${t.hud.lives}: `
-    for (let i = 0; i < lives; i++) {
-      livesText += '▲ '
+    // Update score display (throttled to 10Hz: a score ticker does not need
+    // per-frame DOM writes, which force per-frame style recalc + layout).
+    // Gate on the numeric score first: skips padStart/template alloc at 60Hz.
+    // Both caches are committed only on the frame that actually re-renders, so
+    // a change deferred by the throttle is re-applied on the next update call
+    // (a change that then stays constant can never be swallowed).
+    const now = performance.now()
+    if (score !== this.lastScoreValue && now - this.lastScoreUpdate >= 100) {
+      this.lastScoreUpdate = now
+      this.lastScoreValue = score
+      const scoreText = `${t.hud.score}: ${score.toString().padStart(5, '0')}`
+      if (scoreText !== this.lastScoreText) {
+        this.scoreElement.textContent = scoreText
+        this.lastScoreText = scoreText
+      }
     }
-    this.livesElement.textContent = livesText
 
-    // Update level info display (center, small text)
-    this.levelInfoElement.textContent = `${t.hud.level} ${wave} | ${t.hud.rocks}: ${asteroidsRemaining}`
+    // Update lives display (only when the count changes)
+    if (lives !== this.lastLives) {
+      this.lastLives = lives
+      // Cap the number of triangles rendered: the benchmark grants 999999 lives
+      // and a multi-million-character text node made every subsequent style
+      // recalc + layout (triggered by any other DOM write) cost seconds.
+      const shown = Math.min(lives, 10)
+      let livesText = `${t.hud.lives}: `
+      for (let i = 0; i < shown; i++) {
+        livesText += '▲ '
+      }
+      if (lives > shown) livesText += lives.toString()
+      this.livesElement.textContent = livesText
+    }
+
+    // Update level info display (only when the value changes; also avoids
+    // building the template string 60x/s when nothing changed)
+    if (wave !== this.lastLevelWave || asteroidsRemaining !== this.lastLevelRocks) {
+      this.lastLevelWave = wave
+      this.lastLevelRocks = asteroidsRemaining
+      const levelInfoText = `${t.hud.level} ${wave} | ${t.hud.rocks}: ${asteroidsRemaining}`
+      if (levelInfoText !== this.lastLevelInfoText) {
+        this.levelInfoElement.textContent = levelInfoText
+        this.lastLevelInfoText = levelInfoText
+      }
+    }
   }
 
   private updateColors() {
@@ -245,15 +328,22 @@ export class HUD {
           const s = scores[i]
           const rankLabel = i < 3 ? medalEmojis[i] : `${i + 1}`
           const color = i === 0 ? '#ffd700' : i === 1 ? '#c0c0c0' : i === 2 ? '#cd7f32' : '#ffffff'
-          html += `<tr style="color: ${color};"><td style="padding: 2px 12px 2px 4px; text-align:center;">${rankLabel}</td><td style="padding: 2px 8px;">${s.name}</td><td style="padding: 2px 4px 2px 8px; text-align:right;">${s.score.toString().padStart(5, '0')}</td></tr>`
+          html += `<tr style="color: ${color};"><td style="padding: 2px 12px 2px 4px; text-align:center;">${rankLabel}</td><td style="padding: 2px 8px;">${escapeHtml(s.name)}</td><td style="padding: 2px 4px 2px 8px; text-align:right;">${s.score.toString().padStart(5, '0')}</td></tr>`
         }
         html += `</table>`
       }
 
       html += `<span style="font-size: clamp(16px, 3vw, 24px); margin-top: clamp(10px, 2vh, 20px); display:inline-block;">${t.hud.clickToRestart}</span>`
+      // Two collision handlers can both reach game over in the same frame;
+      // re-parsing the table and re-binding the click handler is pure waste.
+      if (this.gameOverElement.style.display === 'block' && html === this.lastGameOverHTML) {
+        return
+      }
+      this.lastGameOverHTML = html
       this.gameOverElement.innerHTML = html
       this.gameOverElement.style.display = 'block'
       this.gameOverElement.style.cursor = 'pointer'
+      this.gameOverShown = true
 
       // Remove any existing click listeners to avoid duplicates
       if (this.restartHandler) {
@@ -287,6 +377,33 @@ export class HUD {
     }
   }
 
+  public showWelcomeHallOfFame(scores: Array<{name: string, score: number, date: string}>) {
+    const el = document.getElementById('hof-screen') as HTMLElement | null
+    if (!el || scores.length === 0) return
+
+    const medalEmojis = ['🥇', '🥈', '🥉']
+    let rows = ''
+    for (let i = 0; i < scores.length; i++) {
+      const s = scores[i]
+      const rankLabel = i < 3 ? medalEmojis[i] : `${i + 1}`
+      const color = i === 0 ? '#ffd700' : i === 1 ? '#c0c0c0' : i === 2 ? '#cd7f32' : '#ffffff'
+      rows += `<tr style="color: ${color};"><td style="padding: 6px 20px 6px 8px; text-align:center;">${rankLabel}</td><td style="padding: 6px 14px;">${escapeHtml(s.name)}</td><td style="padding: 6px 8px 6px 14px; text-align:right;">${s.score.toString().padStart(5, '0')}</td></tr>`
+    }
+
+    const tbody = el.querySelector('.hof-full-table tbody') as HTMLElement | null
+    if (tbody) {
+      tbody.innerHTML = rows
+    }
+    el.classList.add('visible')
+  }
+
+  public hideWelcomeHallOfFame() {
+    const el = document.getElementById('hof-screen') as HTMLElement | null
+    if (el) {
+      el.classList.remove('visible')
+    }
+  }
+
   public showPowerUpNotification(message: string, color: string, duration: number = 2, size: 'large' | 'medium' | 'small' = 'large') {
     this.notificationElement.textContent = message
     this.notificationElement.style.color = color
@@ -308,53 +425,110 @@ export class HUD {
         break
     }
 
-    // Fade out after duration
-    setTimeout(() => {
+    // Fade out after duration (cancel any pending fade from a previous
+    // notification, otherwise an older timer hid the newer message early)
+    if (this.notificationTimer !== undefined) {
+      clearTimeout(this.notificationTimer)
+    }
+    this.notificationTimer = setTimeout(() => {
+      this.notificationTimer = undefined
       this.notificationElement.style.opacity = '0'
     }, duration * 1000)
   }
 
   public showLevelAnnouncement(level: number) {
     const t = this.i18n.getTranslations()
-    this.levelAnnouncementElement.textContent = `${t.hud.level} ${level}`
+    const el = this.levelAnnouncementElement
+    // The node already exists (built once in the constructor); only its text
+    // string changes, once per level. No innerHTML, no node rebuild.
+    el.textContent = `${t.hud.level} ${level}`
 
-    // Animate: fade in, scale pulse, fade out
-    this.levelAnnouncementElement.style.opacity = '0'
-    this.levelAnnouncementElement.style.transform = 'translate(-50%, -50%) scale(0.5)'
-    this.levelAnnouncementElement.style.transition = 'none'
+    // Waves can be cleared faster than the 2.5s animation, so a previous
+    // announcement may still be running: cancel it before restarting.
+    this.cancelAnnouncementAnimation()
+    this.clearAnnouncementTimers()
 
-    // Force reflow to reset animation
-    void this.levelAnnouncementElement.offsetWidth
+    // Animate with the Web Animations API. The old CSS-transition version had
+    // to set `transition: none`, then READ `offsetWidth` so the browser would
+    // commit it, then set the transition and the target values again. That
+    // offsetWidth read forced a synchronous style recalc + layout of the whole
+    // page (canvas container included) on the level-change frame, which is
+    // exactly the frame that already pays for spawning the new level.
+    // Cancelling a WAAPI animation restarts it without any layout read, and the
+    // keyframes below touch only transform/opacity, so the whole animation runs
+    // on the compositor (no layout, no style-triggered repaint of the canvas).
+    // Timing matches the old transitions: 0.3s opacity fade-in, 0.5s scale-up
+    // (ease-out), pulse 1 -> 1.1 at 0.5s and back at 0.7s (0.2s ease-in-out),
+    // fade-out 2.0s -> 2.5s (ease-in).
+    if (typeof el.animate === 'function') {
+      const duration = 2500
+      // Two animations because opacity and transform have different segment
+      // boundaries; both are compositor-friendly properties.
+      this.announcementAnimations.push(el.animate([
+        { offset: 0, opacity: 0, easing: 'ease-out' },
+        { offset: 0.12, opacity: 1 },              // 300ms
+        { offset: 0.8, opacity: 1, easing: 'ease-in' },
+        { offset: 1, opacity: 0 }                  // 2000ms -> 2500ms
+      ], { duration, fill: 'none' }))
+      this.announcementAnimations.push(el.animate([
+        { offset: 0, transform: 'translate(-50%, -50%) scale(0.5)', easing: 'ease-out' },
+        { offset: 0.2, transform: 'translate(-50%, -50%) scale(1)', easing: 'ease-in-out' },   // 500ms
+        { offset: 0.28, transform: 'translate(-50%, -50%) scale(1.1)', easing: 'ease-in-out' }, // 700ms
+        { offset: 0.36, transform: 'translate(-50%, -50%) scale(1)' },                            // 900ms
+        { offset: 1, transform: 'translate(-50%, -50%) scale(1)' }
+      ], { duration, fill: 'none' }))
+      // fill: 'none' is enough because both animations end on the element's
+      // own inline values (opacity 0, translate(-50%, -50%)), so no
+      // compositor layer is kept alive after the announcement finishes.
+      return
+    }
 
-    // Fade in and scale up
-    this.levelAnnouncementElement.style.transition = 'opacity 0.3s ease-out, transform 0.5s ease-out'
-    this.levelAnnouncementElement.style.opacity = '1'
-    this.levelAnnouncementElement.style.transform = 'translate(-50%, -50%) scale(1)'
-
-    // Pulse effect
-    setTimeout(() => {
-      this.levelAnnouncementElement.style.transition = 'transform 0.2s ease-in-out'
-      this.levelAnnouncementElement.style.transform = 'translate(-50%, -50%) scale(1.1)'
-
-      setTimeout(() => {
-        this.levelAnnouncementElement.style.transform = 'translate(-50%, -50%) scale(1)'
-      }, 200)
-    }, 500)
-
-    // Fade out
-    setTimeout(() => {
-      this.levelAnnouncementElement.style.transition = 'opacity 0.5s ease-in'
-      this.levelAnnouncementElement.style.opacity = '0'
+    // Legacy fallback (no Element.animate): show the announcement and fade it
+    // out on a timer without the scale pulse and, importantly, without the
+    // forced reflow the old transition restart required.
+    el.style.opacity = '1'
+    this.scheduleAnnouncement(() => {
+      el.style.opacity = '0'
     }, 2000)
+  }
+
+  private cancelAnnouncementAnimation(): void {
+    for (let i = 0; i < this.announcementAnimations.length; i++) {
+      this.announcementAnimations[i].cancel()
+    }
+    this.announcementAnimations.length = 0
+  }
+
+  private scheduleAnnouncement(step: () => void, delayMs: number): void {
+    this.announcementTimers.push(setTimeout(step, delayMs))
+  }
+
+  private clearAnnouncementTimers(): void {
+    for (let i = 0; i < this.announcementTimers.length; i++) {
+      clearTimeout(this.announcementTimers[i])
+    }
+    this.announcementTimers.length = 0
   }
 
   public updateActiveEffects(effects: Map<string, { remaining: number, data?: any }>) {
     const t = this.i18n.getTranslations()
 
     if (effects.size === 0) {
-      this.activeEffectsElement.innerHTML = ''
+      if (this.lastEffectsHTML !== '') {
+        this.activeEffectsElement.innerHTML = ''
+        this.lastEffectsHTML = ''
+      }
+      this.lastEffectsSize = 0
       return
     }
+
+    // The rendered values only change at 1Hz (ceil(remaining), 10% bar steps),
+    // so skip rebuilding the HTML string at 60Hz. Rebuild immediately when the
+    // set of active effects changes, otherwise at most every 100ms.
+    const now = performance.now()
+    if (effects.size === this.lastEffectsSize && now - this.lastEffectsBuild < 100) return
+    this.lastEffectsBuild = now
+    this.lastEffectsSize = effects.size
 
     let html = ''
     effects.forEach((effect, type) => {
@@ -383,18 +557,45 @@ export class HUD {
       }
     })
 
-    this.activeEffectsElement.innerHTML = html
+    // Write only when the string changes (ceil(remaining) / bar update ~1Hz)
+    if (html !== this.lastEffectsHTML) {
+      this.activeEffectsElement.innerHTML = html
+      this.lastEffectsHTML = html
+    }
   }
 
   public updateBossHealth(currentHealth: number, maxHealth: number, phase: number, shieldHits: number = 0, hasShield: boolean = false) {
     if (currentHealth <= 0 || maxHealth <= 0) {
-      // Hide boss health bar
-      this.bossHealthElement.style.opacity = '0'
+      // Hide boss health bar (write only when currently visible)
+      if (this.lastBossVisible) {
+        this.bossHealthElement.style.opacity = '0'
+        this.lastBossVisible = false
+        this.lastBossText = ''
+      }
       return
     }
 
-    // Show boss health bar
-    this.bossHealthElement.style.opacity = '1'
+    // Show boss health bar (style write only on the hidden -> visible edge;
+    // writing opacity every frame forced a style recalc each boss-battle frame)
+    if (!this.lastBossVisible) {
+      this.bossHealthElement.style.opacity = '1'
+      this.lastBossVisible = true
+    }
+
+    // This method runs every frame while a boss is alive. The DOM write below
+    // is already gated on the text changing, but the 20-character bar string,
+    // its repeat() calls and the template string were rebuilt 60x/s. Gate on
+    // the raw integer inputs first so an unchanged frame allocates nothing.
+    if (currentHealth === this.lastBossHealth && maxHealth === this.lastBossMaxHealth &&
+        phase === this.lastBossPhase && shieldHits === this.lastBossShieldHits &&
+        hasShield === this.lastBossHasShield) {
+      return
+    }
+    this.lastBossHealth = currentHealth
+    this.lastBossMaxHealth = maxHealth
+    this.lastBossPhase = phase
+    this.lastBossShieldHits = shieldHits
+    this.lastBossHasShield = hasShield
 
     const healthPercent = (currentHealth / maxHealth) * 100
     const barLength = 20 // Total bar length
@@ -421,30 +622,47 @@ export class HUD {
     // Phase indicator
     const phaseText = ` | Phase ${phase}`
 
-    this.bossHealthElement.textContent = `⚠️ BOSS: [${bar}] ${Math.ceil(healthPercent)}%${shieldText}${phaseText}`
-    this.bossHealthElement.style.color = color
-    this.bossHealthElement.style.textShadow = `2px 2px 4px rgba(0,0,0,0.8), 0 0 10px ${color}`
+    const bossText = `⚠️ BOSS: [${bar}] ${Math.ceil(healthPercent)}%${shieldText}${phaseText}`
+    // Write only when the displayed text or color changes (per-hit, not per-frame)
+    if (bossText !== this.lastBossText || color !== this.lastBossColor) {
+      this.bossHealthElement.textContent = bossText
+      this.bossHealthElement.style.color = color
+      this.bossHealthElement.style.textShadow = `2px 2px 4px rgba(0,0,0,0.8), 0 0 10px ${color}`
+      this.lastBossText = bossText
+      this.lastBossColor = color
+    }
   }
 
   public dispose() {
-    // Remove elements from DOM
-    if (this.scoreElement.parentElement) {
-      this.scoreElement.parentElement.removeChild(this.scoreElement)
+    this.clearAnnouncementTimers()
+    this.cancelAnnouncementAnimation()
+    if (this.notificationTimer !== undefined) {
+      clearTimeout(this.notificationTimer)
+      this.notificationTimer = undefined
     }
-    if (this.livesElement.parentElement) {
-      this.livesElement.parentElement.removeChild(this.livesElement)
+    if (this.restartHandler) {
+      this.gameOverElement.removeEventListener('click', this.restartHandler)
+      this.restartHandler = undefined
     }
-    if (this.levelInfoElement.parentElement) {
-      this.levelInfoElement.parentElement.removeChild(this.levelInfoElement)
-    }
-    if (this.gameOverElement.parentElement) {
-      this.gameOverElement.parentElement.removeChild(this.gameOverElement)
-    }
-    if (this.bossHealthElement.parentElement) {
-      this.bossHealthElement.parentElement.removeChild(this.bossHealthElement)
-    }
-    if (this.highScoreElement.parentElement) {
-      this.highScoreElement.parentElement.removeChild(this.highScoreElement)
+
+    // Remove every element this HUD created: notification, active effects and
+    // the level announcement used to be left behind in the container.
+    const elements: HTMLElement[] = [
+      this.scoreElement,
+      this.livesElement,
+      this.levelInfoElement,
+      this.gameOverElement,
+      this.bossHealthElement,
+      this.highScoreElement,
+      this.notificationElement,
+      this.activeEffectsElement,
+      this.levelAnnouncementElement
+    ]
+    for (let i = 0; i < elements.length; i++) {
+      const el = elements[i]
+      if (el.parentElement) {
+        el.parentElement.removeChild(el)
+      }
     }
   }
 }

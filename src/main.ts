@@ -32,6 +32,12 @@ const sceneContainer = document.querySelector<HTMLDivElement>('#scene-container'
 if (sceneContainer) {
   const game = new Game(sceneContainer, i18n)
 
+  // Diagnostic hook: ?debug=1 exposes the instance so a profiler can read
+  // renderer.info (program count, draw calls) and drive spawn routines.
+  if (new URLSearchParams(window.location.search).get('debug') === '1') {
+    ;(window as unknown as { __game?: Game }).__game = game
+  }
+
   // Handle hot module replacement
   if (import.meta.hot) {
     import.meta.hot.dispose(() => {

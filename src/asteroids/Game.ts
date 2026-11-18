@@ -12,7 +12,7 @@ import { AlienCommandShip } from './entities/AlienCommandShip'
 import { type EntityType } from './entities/Entity'
 import { Physics } from './systems/Physics'
 import { Collision } from './systems/Collision'
-import { Input } from './systems/Input'
+import { Input, isTextEntryActive } from './systems/Input'
 import { HUD } from './ui/HUD'
 import { PauseMenu } from './ui/PauseMenu'
 import { TouchInputManager } from './ui/TouchInput'
@@ -26,10 +26,16 @@ import { Buildup, type BuildupType } from './entities/Buildup'
 import type { LocalizationManager } from '../systems/LocalizationManager'
 import { LightPool } from './utils/LightPool'
 import { SpatialGrid } from './systems/SpatialGrid'
+import { FORCE_FIELD_RADIUS_SQ, pushAcceleration } from './systems/ForceField'
 import { HighScoreManager, type HighScoreEntry } from './systems/HighScoreManager'
 import { VisualEffects } from './systems/VisualEffects'
 import { WaveManager } from './systems/WaveManager'
 import { ObjectPool } from './systems/ObjectPool'
+import { warmupShaders } from './systems/ShaderWarmup'
+import { maybeStartBenchmark } from './bench'
+import type { BenchmarkRunner } from './bench/Benchmark'
+import type { BenchStateCounts, BenchPowerupKind } from './bench/types'
+import type { ShipInput } from './systems/Input'
 
 
 export class Game {
@@ -70,6 +76,7 @@ export class Game {
   private lives: number = 3
   private wave: number = 1
   private gameOver: boolean = false
+  private pendingGameOver: boolean = false // defer showGameOver until name entry done
   private paused: boolean = false
   private gameStarted: boolean = false
   private lastTime: number = 0
@@ -89,6 +96,32 @@ export class Game {
   private waveManager!: WaveManager
   private lightPool: LightPool
   private spatialGrid: SpatialGrid
+  // Second grid holding ONLY non-projectile entities (asteroids, aliens,
+  // flocks, boss). Projectiles query this instead of the full grid: with the
+  // full weapon stack the field can hold thousands of bullets, and querying
+  // the full grid makes each projectile iterate over every other projectile
+  // (O(n²) type checks per frame). Targets are ~100 or fewer.
+  private targetGrid: SpatialGrid
+
+  // Hard cap on live bullets. Full weapon stack (rapid 12.5ms + spread 17 +
+  // range buildups → 3s lifetime) can otherwise sustain 3–9k live bullets,
+  // which stalls the main thread (see bench: bullet-hell cascade). The oldest
+  // bullets (closest to expiry) are dropped first. Gameplay impact at this
+  // density is nil (the screen is already a solid curtain of fire).
+  private readonly MAX_LIVE_BULLETS = 1200
+  private readonly MAX_LIVE_ALIEN_BULLETS = 600
+
+  // Persistent entity→index maps for checkCollisions. Rebuilt every frame but
+  // the Map instances are reused (.clear() only) instead of allocating four
+  // new Maps (and their internal tables) per frame.
+  private readonly asteroidMap = new Map<Asteroid, number>()
+  private readonly alienMap = new Map<AlienShip, number>()
+  private readonly flockMap = new Map<AlienFlock, number>()
+  private readonly torpedoMap = new Map<Torpedo, number>()
+  // Persistent pair-key set for asteroid-asteroid collision dedup.
+  // Numeric keys (minIdx * 4096 + maxIdx) avoid a string template literal per pair.
+  private readonly checkedPairKeys = new Set<number>()
+
   private highScoreManager = new HighScoreManager()
 
   // Swarm tracking for power-up drops when all buildups are maxed
@@ -102,6 +135,27 @@ export class Game {
   // Performance: cached arrays/objects to avoid allocations in update loop
   // Pre-allocated to avoid allocations during gameplay (grows as needed, never shrinks)
   private cachedAsteroidPositions: THREE.Vector3[] = []
+  // Reused per-frame alien-separation snapshot (one vector per alien, never
+  // re-allocated per entity per frame).
+  private cachedAlienPositions: THREE.Vector3[] = []
+  // Interceptor asteroid-avoidance scratch. applyAsteroidAvoidance() iterates
+  // every entry of the array it is given, so stale entries must not be passed:
+  // the pool holds the Vector3s (never shrinks) and the view holds references
+  // to the first N of them, rebuilt per flock without allocating vectors.
+  private flockAvoidancePool: THREE.Vector3[] = []
+  private readonly flockAvoidanceView: THREE.Vector3[] = []
+  // Per-frame scratch vectors for getPositionOut()/getVelocityOut(). Each one is
+  // written and consumed inside a single loop iteration (or a single call), so
+  // one shared instance per role is safe and saves a clone per entity per frame.
+  private readonly cachedShipPosition: THREE.Vector3 = new THREE.Vector3()
+  private readonly cachedFollowPosition: THREE.Vector3 = new THREE.Vector3()
+  private readonly cachedFollowVelocity: THREE.Vector3 = new THREE.Vector3()
+  private readonly cachedEntityPosition: THREE.Vector3 = new THREE.Vector3()
+  private readonly cachedEntityVelocity: THREE.Vector3 = new THREE.Vector3()
+  private readonly cachedBlackHolePos: THREE.Vector3 = new THREE.Vector3()
+  // Ship force field scratch (see ForceField.ts): reused every frame, never stored.
+  private readonly cachedFieldAsteroidPos: THREE.Vector3 = new THREE.Vector3()
+  private readonly cachedFieldAsteroidVel: THREE.Vector3 = new THREE.Vector3()
   private cachedBounds = {
     width: 0,
     height: 0,
@@ -118,10 +172,64 @@ export class Game {
   // Event listener references for cleanup
   private welcomeScreenClickHandler?: () => void
   private windowResizeHandler?: () => void
+  private welcomeHofTimerId?: number
+  private welcomeHofHideTimerId?: number
 
   // Cached vectors for black hole calculations (reused to avoid allocations)
   private cachedBlackHoleDirection: THREE.Vector3 = new THREE.Vector3()
+
+  // Benchmark mode (see src/asteroids/bench) — null when not running a bench
+  private benchRunner: BenchmarkRunner | null = null
+  private benchInput: ShipInput | null = null
+  private benchSkipRender = false
+  private benchNoHud = false
+
+  // Shader warm-up state (see systems/ShaderWarmup.ts)
+  private shaderWarmupTimer: number | null = null
+  private shaderWarmupMs = 0
+  // ?debug=1: publish renderer counters to window.__perf once per second
+  private debugPerfEnabled = false
+  private lastPerfPublish = 0
+
+  // Spin-locator: per-frame section trail, mirrored to localStorage (disk)
+  // so a driver can read it even while the main thread is stuck.
+  private markTrailArr: { n: string, t: number }[] = []
+  private lastMarkWrite = 0
+  // The DNS beacon was a one-off debugging aid (it throws ERR_CONNECTION_REFUSED
+  // into the console every 500 ms during bench runs). Opt in with ?bench-beacon=1.
+  private benchBeaconEnabled = new URLSearchParams(window.location.search).get('bench-beacon') === '1'
+  private recordMarkRaw(name: string): void {
+    this.recordMark(name, performance.now())
+  }
+  private recordMark(name: string, t: number): void {
+    if (!this.benchRunner) return
+    const w = window as unknown as { __DSH_MARK__?: (n: string) => void }
+    if (!w.__DSH_MARK__) w.__DSH_MARK__ = (n: string) => this.recordMarkRaw(n)
+    const a = this.markTrailArr
+    a.push({ n: name, t: Math.round(t) })
+    if (a.length > 24) a.shift()
+    if (this.benchBeaconEnabled && t - this.lastMarkWrite > 500) {
+      this.lastMarkWrite = t
+      try {
+        // Beacon travels through Chrome's network service, so it keeps
+        // arriving even while the renderer main thread is stuck.
+        navigator.sendBeacon(
+          'http://127.0.0.1:4179/t',
+          JSON.stringify({ m: a.slice(-10).map((x) => x.n + ':' + x.t).join(','), pn: Math.round(t), wall: Date.now() })
+        )
+      } catch { /* ignore */ }
+    }
+  }
+  private benchLoopStopped = false
+  private prevFrameNow = 0
   private cachedBlackHolePullForce: THREE.Vector3 = new THREE.Vector3()
+
+  // Cached HUD power-up snapshot. ship.getActivePowerUps() allocates a Map plus
+  // one object per active effect; the HUD rebuilds its DOM at most every 100 ms,
+  // so refreshing this snapshot at 10 Hz is visually identical and 6x cheaper.
+  // The HUD is still fed every frame so its own dirty check keeps its cadence.
+  private cachedActiveEffects = new Map<string, { remaining: number, data?: any }>()
+  private activeEffectsRefreshTimer = 0.1 // >= interval → refresh on the first frame
 
   // Performance profiler — toggle with F2 key, prints stats every 5 seconds
   private profilingEnabled: boolean = false
@@ -149,6 +257,10 @@ export class Game {
   constructor(container: HTMLElement, i18n: LocalizationManager) {
     this.i18n = i18n
 
+    // ?debug=1: the same hook main.ts uses to expose __game; we additionally
+    // publish cheap renderer counters as window.__perf.
+    this.debugPerfEnabled = new URLSearchParams(window.location.search).get('debug') === '1'
+
     // Create scene
     this.scene = new THREE.Scene()
     this.scene.background = new THREE.Color(0x000011)
@@ -160,6 +272,7 @@ export class Game {
     // Grid cell size of 5 units provides good balance
     // Pass wrap dimensions so entities near edges find wrapped neighbors
     this.spatialGrid = new SpatialGrid(this.PLAYFIELD_WIDTH, this.PLAYFIELD_HEIGHT, 5, this.PLAYFIELD_WIDTH, this.PLAYFIELD_HEIGHT)
+    this.targetGrid = new SpatialGrid(this.PLAYFIELD_WIDTH, this.PLAYFIELD_HEIGHT, 5, this.PLAYFIELD_WIDTH, this.PLAYFIELD_HEIGHT)
 
     // Initialize sound manager
     this.soundManager = new SoundManager()
@@ -189,15 +302,24 @@ export class Game {
     // Initialize cached bounds
     this.updateCachedBounds()
 
-    // Create renderer with advanced settings for better visuals
+    // Create renderer with advanced settings for better visuals.
+    // ?bench-quality=low (used by the automated benchmark under software GL)
+    // disables MSAA and forces pixelRatio 1 so frames leave the main thread
+    // often enough for the driver to collect metrics.
+    const benchQuality = new URLSearchParams(window.location.search).get('bench-quality')
+    const benchLowQuality = benchQuality === 'low'
+    // bench-quality=off: skip GL rendering entirely (pure-JS benchmark mode)
+    this.benchSkipRender = benchQuality === 'off'
+    // ?nohud=1 (bisect only): skip per-frame HUD DOM writes
+    this.benchNoHud = new URLSearchParams(window.location.search).get('nohud') === '1'
     this.renderer = new THREE.WebGLRenderer({
-      antialias: true,
+      antialias: !benchLowQuality,
       alpha: false,
       powerPreference: 'high-performance'
     })
     this.renderer.setSize(container.clientWidth, container.clientHeight)
     // Cap pixel ratio for better performance on high-DPI displays
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+    this.renderer.setPixelRatio(benchLowQuality ? 1 : Math.min(window.devicePixelRatio, 2))
     // Shadows disabled — causes aliasing and slowdowns with orthographic camera (top-down game)
     // this.renderer.shadowMap.enabled = true
     // this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
@@ -242,7 +364,8 @@ export class Game {
         overlay.style.display = 'flex'
         const input = overlay.querySelector('#highscore-name-input') as HTMLInputElement | null
         if (input) {
-          input.value = this.highScoreManager['DEFAULT_NAME'] || 'PILOT'
+          // Pre-fill with last saved pilot name, or default
+          input.value = this.highScoreManager.getPilotName() || this.highScoreManager.getDefaultName()
           input.focus()
         }
       }
@@ -259,8 +382,14 @@ export class Game {
         saveBtn.addEventListener('click', () => {
           const name = input?.value.trim() || 'PILOT'
           this.highScoreManager.setLatestName(name)
+          this.highScoreManager.setPilotName(name)
           this.hud.updateHighScoreDisplay(this.highScoreManager.getTopScores())
           this.hud.saveHighScoreName(this.score, name)
+          // Show game over screen after name entry
+          if (this.pendingGameOver) {
+            this.pendingGameOver = false
+            this.hud.showGameOver(this.score, true, this.highScoreManager.getTopScores())
+          }
         })
       }
 
@@ -269,6 +398,11 @@ export class Game {
           const overlay = document.getElementById('highscore-name-overlay') as HTMLElement | null
           if (overlay) {
             overlay.style.display = 'none'
+          }
+          // Show game over screen after cancelling name entry
+          if (this.pendingGameOver) {
+            this.pendingGameOver = false
+            this.hud.showGameOver(this.score, true, this.highScoreManager.getTopScores())
           }
         })
       }
@@ -287,6 +421,12 @@ export class Game {
     // Initialize high score display
     this.hud.updateHighScoreDisplay(this.highScoreManager.getTopScores())
 
+    // Update pilot name on welcome screen
+    this.updateWelcomePilotName()
+
+    // Start periodic Hall of Fame on welcome screen (every 7s, show for 3s)
+    this.startWelcomeHallOfFame()
+
     // Set up pause menu callbacks
     this.pauseMenu.setCallbacks(
       () => this.togglePause(),
@@ -303,6 +443,9 @@ export class Game {
         this.gameOver = false
         this.paused = false
         this.gameStarted = false
+        this.soundManager.stopBackgroundMusic()
+        this.startWelcomeHallOfFame()
+        this.updateWelcomePilotName()
       }
     )
 
@@ -376,6 +519,10 @@ export class Game {
 
     // Handle key events for pause and fullscreen
     window.addEventListener('keydown', (event) => {
+      // While the pilot-name field is open, every key is text: typing "PILOT"
+      // would otherwise pause on P and toggle fullscreen on F.
+      if (isTextEntryActive(event.target)) return
+
       if (event.code === 'KeyP' || event.code === 'Escape') {
         this.togglePause()
       }
@@ -398,10 +545,46 @@ export class Game {
 
     // Start animation loop (game will begin when startGame() is called)
     this.animate()
+
+    // Benchmark mode: ?bench=<scenarioId> auto-starts the game and runs a
+    // measured scenario (see src/asteroids/bench). No-op without the param.
+    maybeStartBenchmark(this)
+
+    // Shader warm-up: instantiate one of every spawnable entity invisibly in
+    // the real scene and compile it after the first frame has been painted.
+    // Fire-and-forget by design — the game must run even if this fails, and it
+    // must never delay the first frame. ?bench-quality=off skips GL rendering
+    // entirely, so there is nothing to compile in that mode.
+    if (!this.benchSkipRender) {
+      // Wait for one animation frame (i.e. one painted frame) and a task turn
+      // before compiling: compileAsync's synchronous part acquires programs on
+      // the main thread, and the welcome screen must paint before that.
+      requestAnimationFrame(() => {
+        if (this.isDestroyed) return
+        this.shaderWarmupTimer = window.setTimeout(() => {
+          this.shaderWarmupTimer = null
+          warmupShaders(this.renderer, this.scene, this.camera)
+            .then((result) => {
+              this.shaderWarmupMs = result.compileMs
+              console.log(
+                `[ShaderWarmup] ${result.compileMs.toFixed(0)} ms, ` +
+                `+${result.programsAdded} programs (${result.programsTotal} total), ` +
+                `${result.materialCount} materials`
+              )
+            })
+            .catch((error) => {
+              // Worst case we play without pre-warmed shaders; never break the game.
+              console.warn('[ShaderWarmup] skipped:', error)
+            })
+        }, 0)
+      })
+    }
   }
 
   private startGame() {
     if (this.gameStarted) return
+
+    this.stopWelcomeHallOfFame()
 
     this.gameStarted = true
 
@@ -414,13 +597,19 @@ export class Game {
     // Resume audio context and play welcome sound
     this.soundManager.resume()
     this.soundManager.playWelcome()
+    this.soundManager.playBackgroundMusicMP3(this.wave)
 
-    // Enter fullscreen automatically on game start (user gesture context allows it)
-    const canvas = this.renderer.domElement.parentElement
-    canvas?.requestFullscreen().catch(() => {})
-
-    // Hide cursor in fullscreen
-    document.body.style.cursor = 'none'
+    // Enter fullscreen automatically on game start (user gesture context
+    // allows it). Skipped in benchmark mode: requestFullscreen puts the
+    // headless page into a hidden/occluded state which stops requestAnimationFrame.
+    const benchParam = new URLSearchParams(window.location.search).get('bench')
+    const isBench = !!benchParam && benchParam !== 'off'
+    if (!isBench) {
+      const canvas = this.renderer.domElement.parentElement
+      canvas?.requestFullscreen().catch(() => {})
+      // Hide cursor in fullscreen
+      document.body.style.cursor = 'none'
+    }
 
     // Enable invincibility at game start (longer duration to cover approach animation)
     this.ship.enableInvincibility(7.0) // 2s approach + 5s normal invincibility
@@ -442,6 +631,55 @@ export class Game {
 
     // Reset lastTime to prevent huge deltaTime
     this.lastTime = performance.now()
+  }
+
+  private startWelcomeHallOfFame() {
+    this.stopWelcomeHallOfFame() // Clear any existing timer first
+
+    const scores = this.highScoreManager.getTopScores();
+    if (scores.length === 0) return
+
+    // Cycle: welcome 7s → fade HOF in → show 3s → fade out → repeat
+    const cycle = () => {
+      if (!this.gameStarted && !this.isDestroyed) {
+        // Wait 7s on welcome, then show HOF
+        this.welcomeHofTimerId = setTimeout(() => {
+          if (this.gameStarted || this.isDestroyed) return
+          const currentScores = this.highScoreManager.getTopScores()
+          if (currentScores.length > 0) {
+            this.hud.showWelcomeHallOfFame(currentScores) // fade in
+          }
+
+          // Hide after 3s, then restart cycle
+          this.welcomeHofHideTimerId = setTimeout(() => {
+            this.hud.hideWelcomeHallOfFame() // fade out
+            delete (this as any).welcomeHofHideTimerId
+            cycle() // restart the loop
+          }, 6000) as unknown as number
+        }, 7000) as unknown as number
+      }
+    }
+
+    cycle()
+  }
+
+  private stopWelcomeHallOfFame() {
+    if (this.welcomeHofTimerId !== undefined) {
+      clearTimeout(this.welcomeHofTimerId)
+      delete (this as any).welcomeHofTimerId
+    }
+    if (this.welcomeHofHideTimerId !== undefined) {
+      clearTimeout(this.welcomeHofHideTimerId)
+      delete (this as any).welcomeHofHideTimerId
+    }
+    this.hud.hideWelcomeHallOfFame()
+  }
+
+  private updateWelcomePilotName(): void {
+    const el = document.getElementById('welcome-pilot') as HTMLElement | null
+    if (!el) return
+    const name = this.highScoreManager.getPilotName()
+    el.textContent = name ? `PILOT: ${name}` : ''
   }
 
   private onWindowResize() {
@@ -855,13 +1093,16 @@ export class Game {
 
     const currentTime = performance.now() / 1000
 
-    // Count only small and tiny asteroids
-    const smallAsteroids = this.asteroids.filter(asteroid => {
-      const size = asteroid.getSize()
-      return size === 'small' || size === 'tiny'
-    })
-    const smallCount = smallAsteroids.length
-    const totalCount = this.asteroids.length
+    // Count only small and tiny asteroids. This runs every frame, so count
+    // in-place (the old filter() allocated a throwaway array per frame) and
+    // stop as soon as the threshold can no longer be met.
+    const asteroids = this.asteroids
+    const totalCount = asteroids.length
+    let smallCount = 0
+    for (let i = 0; i < totalCount && smallCount < 5; i++) {
+      const size = asteroids[i].getSize()
+      if (size === 'small' || size === 'tiny') smallCount++
+    }
 
     // Trigger alien spawning when:
     // - Total asteroids < 7
@@ -1233,30 +1474,36 @@ export class Game {
   }
   
   private animate = () => {
+    // The benchmark stops the loop once its report is published; the main
+    // thread must go idle so the driver can collect results via CDP.
+    if (this.benchLoopStopped) return
     requestAnimationFrame(this.animate)
-    // DEBUG: Confirm animate is running
-    if (Math.random() < 0.01) console.log("[ANIMATE] animate loop running!")
+
+    const benchActive = this.benchRunner !== null
+    const prof = this.profilingEnabled || benchActive
+    const frameNow = performance.now()
+    let updateMs = 0
 
     if (!this.paused && !this.gameOver && this.gameStarted) {
-      const currentTime = performance.now()
-      const deltaTime = (currentTime - this.lastTime) / 1000 // Convert to seconds
-      this.lastTime = currentTime
+      // Tab switch / long stall: discard the elapsed wall time instead of
+      // simulating a clamped 100 ms step (update() caps dt at 0.1 s), which
+      // teleports every entity several frames' worth and can kill the player
+      // the instant they come back to the tab.
+      const rawDelta = (frameNow - this.lastTime) / 1000
+      const deltaTime = rawDelta > 0.25 ? 1 / 60 : rawDelta
+      this.lastTime = frameNow
 
-      const updateStart = this.profilingEnabled ? performance.now() : 0
+      const updateStart = prof ? performance.now() : 0
       this.update(deltaTime)
-      const updateEnd = this.profilingEnabled ? performance.now() : 0
+      updateMs = prof ? performance.now() - updateStart : 0
 
-      const renderStart = this.profilingEnabled ? performance.now() : 0
-      const renderEnd = this.profilingEnabled ? performance.now() : 0
-
-      if (this.profilingEnabled) {
-        this.profileStats.totalUpdate = updateEnd - updateStart
-        this.profileStats.renderTime = renderEnd - renderStart
+      if (prof) {
+        this.profileStats.totalUpdate = updateMs
         this.profileStats.frameCount++
         this.profileTimer += deltaTime
 
         // Print stats every 5 seconds
-        if (this.profileTimer >= 5.0) {
+        if (this.profilingEnabled && this.profileTimer >= 5.0) {
           this.printProfileStats(this.profileStats.frameCount, this.profileTimer)
           this.profileStats.frameCount = 0
           this.profileTimer = 0
@@ -1267,9 +1514,76 @@ export class Game {
     }
 
     // Direct render (PostProcessing was removed for performance/visual quality)
-    this.renderer.render(this.scene, this.camera)
+    const renderStart = prof ? performance.now() : 0
+    if (!this.benchSkipRender) {
+      this.renderer.render(this.scene, this.camera)
+    }
+    const renderMs = prof ? performance.now() - renderStart : 0
+
+    if (prof) {
+      // Measure the ACTUAL render call (the old profiler measured the gap
+      // between two timestamps taken before the render, which was ~0)
+      this.profileStats.renderTime = renderMs
+    }
+
+    // ?debug=1 diagnostic snapshot, throttled to once per second.
+    if (this.debugPerfEnabled) this.publishDebugPerf()
+
+    if (benchActive) {
+      const _stStart = performance.now()
+      const st = this.benchState()
+      const benchStateMs = performance.now() - _stStart
+      // Forced reflow: measures style+layout cost of DOM invalidations queued
+      // by per-frame HUD writes (Blink runs layout as a separate main-thread task)
+      const _rfStart = performance.now()
+      void document.body.offsetHeight
+      const reflowMs = performance.now() - _rfStart
+      const mem = (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory
+      this.benchRunner!.onFrame({
+        frameMs: this.prevFrameNow ? frameNow - this.prevFrameNow : 16.7,
+        updateMs,
+        renderMs,
+        benchStateMs,
+        callbackMs: performance.now() - frameNow,
+        reflowMs,
+        drawCalls: st.drawCalls,
+        triangles: st.triangles,
+        sceneChildren: st.sceneChildren,
+        asteroids: st.asteroids,
+        aliens: st.aliens,
+        flocks: st.flocks,
+        bullets: st.bullets,
+        alienBullets: st.alienBullets,
+        torpedoes: st.torpedoes,
+        missiles: st.missiles,
+        particles: st.particles,
+        lights: st.lights,
+        heapMB: mem ? mem.usedJSHeapSize / 1048576 : 0,
+      })
+    }
+    this.prevFrameNow = frameNow
 
     return
+  }
+
+  /**
+   * ?debug=1 diagnostic: expose { programs, calls, compileMs } on window.__perf
+   * once per second. One object assignment per second (not per frame) keeps the
+   * hook invisible to the measurement it is meant to describe.
+   */
+  private publishDebugPerf(): void {
+    const now = performance.now()
+    if (now - this.lastPerfPublish < 1000) return
+    this.lastPerfPublish = now
+
+    const target = window as unknown as {
+      __perf?: { programs: number, calls: number, compileMs: number }
+    }
+    target.__perf = {
+      programs: this.renderer.info.programs?.length ?? 0,
+      calls: this.renderer.info.render.calls,
+      compileMs: this.shaderWarmupMs,
+    }
   }
 
   // Performance: return cached bounds instead of creating new object
@@ -1280,13 +1594,35 @@ export class Game {
   private update(deltaTime: number) {
     // Clamp deltaTime to prevent physics explosions
     deltaTime = Math.min(deltaTime, 0.1) // Max 100ms per frame
+    // Spin-locator marks are bench/debug instrumentation (bench/spin-stack2.mjs
+    // reads u0..u6). performance.mark() creates a PerformanceEntry, so keep the
+    // six marks off the always-on path and only emit them during bench runs.
+    const spinMarks = this.benchRunner !== null
+    if (spinMarks) {
+      performance.mark('u0')
+      this.recordMark('u0', performance.now())
+    }
+
+    // Bench mode drives the ship with an autopilot input
+    const input = this.benchInput ?? this.input
 
     // Update ship
-    this.ship.update(deltaTime, this.input, this.particleSystem, this.soundManager)
+    this.ship.update(deltaTime, input, this.particleSystem, this.soundManager)
+    if (spinMarks) {
+      performance.mark('u1')
+      this.recordMark('u1', performance.now())
+    }
 
-    // Update camera controller (follow ship and apply effects)
-    this.cameraController.updateFollowTarget(this.ship.getPosition(), this.ship.getVelocity())
+    // Update camera controller (follow ship and apply effects). The controller
+    // reads the values immediately, so scratch vectors are safe here.
+    this.ship.getPositionOut(this.cachedFollowPosition)
+    this.ship.getVelocityOut(this.cachedFollowVelocity)
+    this.cameraController.updateFollowTarget(this.cachedFollowPosition, this.cachedFollowVelocity)
     this.cameraController.update(deltaTime)
+    if (spinMarks) {
+      performance.mark('u2')
+      this.recordMark('u2', performance.now())
+    }
 
     // Wrap ship at screen edges
     const bounds = this.getScreenBounds()
@@ -1332,7 +1668,7 @@ export class Game {
     }
 
     // Handle summon powerup ability (E key)
-    if (this.input.wasJustPressed('KeyE')) {
+    if (input.wasJustPressed('KeyE')) {
       if (this.ship.attemptSummonPowerup()) {
         // Summon a random powerup near the ship
         this.summonPowerupNearShip()
@@ -1352,11 +1688,13 @@ export class Game {
     const magneticRange = 16.5 // 3x larger range (was 5.5)
     const magneticRangeSquared = magneticRange * magneticRange // Pre-calculate squared range
     const magneticStrength = 36.0 // 3x stronger (was 12.0)
-    const shipPosition = this.ship.getPosition()
+    // Shared for this frame's power-up/buildup/alien/flock updates: nothing in
+    // that stretch moves the ship, and every callee copies or reads immediately.
+    const shipPosition = this.ship.getPositionOut(this.cachedShipPosition)
 
     for (const powerUp of this.powerUps) {
       // Check squared distance to ship (avoid expensive sqrt)
-      const powerUpPos = powerUp.getPosition()
+      const powerUpPos = powerUp.getPositionOut(this.cachedEntityPosition)
       const dx = powerUpPos.x - shipPosition.x
       const dy = powerUpPos.y - shipPosition.y
       const distanceSquared = dx * dx + dy * dy
@@ -1391,10 +1729,34 @@ export class Game {
 
     // Update asteroids (reverse loop to allow safe removal)
     const _profAsteroidsStart = this.profilingEnabled ? performance.now() : 0
+    // Shield aura doubles as a weak anti-gravity field: resolve its strength
+    // once per frame (0 when the ship has no shield) instead of per asteroid.
+    const forceFieldStrength = this.ship.getForceFieldStrength()
     for (let i = this.asteroids.length - 1; i >= 0; i--) {
       const asteroid = this.asteroids[i]
       asteroid.update(deltaTime)
       this.physics.wrapScreen(asteroid, bounds.width, bounds.height)
+
+      // Force field push: squared-distance reject first, one sqrt only for the
+      // few rocks inside the field, no allocations. Dying rocks are left alone
+      // so the nudge never fights a death animation.
+      if (forceFieldStrength > 0 && !asteroid.isDyingNow()) {
+        const asteroidPos = asteroid.getPositionOut(this.cachedFieldAsteroidPos)
+        const dx = asteroidPos.x - shipPosition.x
+        const dy = asteroidPos.y - shipPosition.y
+        const distSq = dx * dx + dy * dy
+        if (distSq < FORCE_FIELD_RADIUS_SQ && distSq > 1e-6) {
+          const dist = Math.sqrt(distSq)
+          const accel = pushAcceleration(dist, forceFieldStrength, asteroid.getSize())
+          if (accel > 0) {
+            const scale = (accel * deltaTime) / dist
+            const vel = asteroid.getVelocityOut(this.cachedFieldAsteroidVel)
+            vel.x += dx * scale
+            vel.y += dy * scale
+            asteroid.setVelocity(vel)
+          }
+        }
+      }
 
       // Remove asteroids with completed death animations
       if (asteroid.isDeathAnimationComplete()) {
@@ -1414,21 +1776,26 @@ export class Game {
     }
     this.cachedAsteroidPositions.length = this.asteroids.length
     for (let i = 0; i < this.asteroids.length; i++) {
-      this.cachedAsteroidPositions[i].copy(this.asteroids[i].getPosition())
+      this.asteroids[i].getPositionOut(this.cachedAsteroidPositions[i])
+    }
+
+    // Snapshot alien positions once per frame into reused vectors instead of
+    // rebuilding an "other aliens" array for every alien (O(n²) per frame).
+    while (this.cachedAlienPositions.length < this.aliens.length) {
+      this.cachedAlienPositions.push(new THREE.Vector3())
+    }
+    this.cachedAlienPositions.length = this.aliens.length
+    for (let i = 0; i < this.aliens.length; i++) {
+      this.aliens[i].getPositionOut(this.cachedAlienPositions[i])
     }
 
     for (let i = this.aliens.length - 1; i >= 0; i--) {
       const alien = this.aliens[i]
 
-      // Get positions of other aliens (excluding current one)
-      const otherAlienPositions: THREE.Vector3[] = []
-      for (let j = 0; j < this.aliens.length; j++) {
-        if (j !== i) {
-          otherAlienPositions.push(this.aliens[j].getPosition())
-        }
-      }
-
-      const alienBullet = alien.update(deltaTime, shipPosition, this.cachedAsteroidPositions, this.PLAYFIELD_WIDTH, this.PLAYFIELD_HEIGHT, otherAlienPositions)
+      // Separation only reacts to neighbours closer than 0.1 units, so passing
+      // the shared snapshot (which includes the alien itself at distance 0)
+      // is behaviourally identical to the old per-alien filtered array.
+      const alienBullet = alien.update(deltaTime, shipPosition, this.cachedAsteroidPositions, this.PLAYFIELD_WIDTH, this.PLAYFIELD_HEIGHT, this.cachedAlienPositions)
 
       // Add alien bullet if fired
       if (alienBullet) {
@@ -1445,7 +1812,8 @@ export class Game {
       const flock = this.alienFlocks[i]
 
       // Calculate distance to player for LOD
-      const distanceToShip = flock.getPosition().distanceTo(shipPosition)
+      const flockPosition = flock.getPositionOut(this.cachedEntityPosition)
+      const distanceToShip = flockPosition.distanceTo(shipPosition)
 
       // Throttle distant flock updates (>15 units away)
       // Update every other frame for distant flocks
@@ -1458,21 +1826,30 @@ export class Game {
 
         // Apply asteroid avoidance for intelligent swarm types (interceptors)
         // Use spatial grid to get nearby asteroids instead of all asteroids
-        const nearbyAsteroids = this.spatialGrid.getNearby(flock)
-        const asteroidPositions: THREE.Vector3[] = []
+        const nearbyAsteroids = this.targetGrid.getNearby(flock)
+        // Build the avoidance list into the preallocated vector pool: this used
+        // to allocate one Vector3 per nearby asteroid per flock per frame.
+        // `view` is a fresh list of references to the first N pool vectors.
+        const pool = this.flockAvoidancePool
+        const view = this.flockAvoidanceView
+        view.length = 0
         for (const entity of nearbyAsteroids) {
           if (entity.getType() === 'asteroid') {
             const asteroid = entity as Asteroid
             // Only consider asteroids not in death animation
             if (!asteroid.isDyingNow()) {
-              asteroidPositions.push(asteroid.getPosition())
+              const idx = view.length
+              if (idx === pool.length) pool.push(new THREE.Vector3())
+              const asteroidPos = pool[idx]
+              asteroid.getPositionOut(asteroidPos)
+              view.push(asteroidPos)
             }
           }
         }
-        flock.applyAsteroidAvoidance(asteroidPositions, deltaTime)
+        flock.applyAsteroidAvoidance(view, deltaTime)
       } else {
         // Still update position for smooth movement, but skip expensive calculations
-        flock.getMesh().position.copy(flock.getPosition())
+        flock.getMesh().position.copy(flockPosition)
       }
 
       // Try to shoot at player (wave 3+, fighter/assault/elite only)
@@ -1513,7 +1890,6 @@ export class Game {
 
     // Update boss
     if (this.boss && !this.boss.isDead()) {
-      const shipPosition = this.ship.getPosition()
       const bounds = this.getScreenBounds()
       const bossBullets = this.boss.update(deltaTime, shipPosition, bounds.width, bounds.height)
       
@@ -1526,7 +1902,7 @@ export class Game {
       // Update boss shield position
       const shieldMesh = this.boss.getShieldMesh()
       if (shieldMesh) {
-        shieldMesh.position.copy(this.boss.getPosition())
+        this.boss.getPositionOut(shieldMesh.position)
       }
     } else if (this.boss && this.boss.isDead()) {
       // Boss is dead, remove it
@@ -1548,8 +1924,8 @@ export class Game {
         const angle = (i * Math.PI * 2) / 5
         const distance = 3 + Math.random() * 2
         const powerUpPosition = new THREE.Vector3(
-          this.boss.getPosition().x + Math.cos(angle) * distance,
-          this.boss.getPosition().y + Math.sin(angle) * distance,
+          bossPos.x + Math.cos(angle) * distance,
+          bossPos.y + Math.sin(angle) * distance,
           0
         )
         this.spawnPowerUp(powerUpPosition)
@@ -1562,34 +1938,84 @@ export class Game {
       this.boss = null
     }
 
-    // Update bullets
+    // Update player bullets
     const _profBulletsStart = this.profilingEnabled ? performance.now() : 0
-    for (let i = this.bullets.length - 1; i >= 0; i--) {
-      const bullet = this.bullets[i]
+    // Forward compaction (write index) instead of a reverse
+    // loop with splice(i, 1): at 1k+ live bullets each expiry memmoved the
+    // whole tail. Expired bullets go back to the pool exactly as before.
+    const bullets = this.bullets
+    let bulletWrite = 0
+    for (let i = 0; i < bullets.length; i++) {
+      const bullet = bullets[i]
       bullet.update(deltaTime, this.particleSystem)
 
       if (bullet.getAge() > bullet.getMaxAge()) {
-        this.scene.remove(bullet.getMesh())
-        bullet.dispose()
-        this.bullets.splice(i, 1)
+        // Return to pool (mesh stays in scene, hidden): scene.remove + dispose
+        // was the only remaining O(n) removal + GL resource churn on bullet expiry
+        this.bulletPool.release(bullet)
         continue
       }
 
       this.physics.wrapScreen(bullet, bounds.width, bounds.height)
+      bullets[bulletWrite++] = bullet
+    }
+    bullets.length = bulletWrite
+
+    // Performance guard: cap live player bullets (drop oldest = closest to expiry)
+    if (this.bullets.length > this.MAX_LIVE_BULLETS) {
+      const dropCount = this.bullets.length - this.MAX_LIVE_BULLETS
+      for (let i = 0; i < dropCount; i++) {
+        this.bulletPool.release(this.bullets[i])
+      }
+      this.bullets.splice(0, dropCount)
     }
 
-    // Update alien bullets
-    for (let i = this.alienBullets.length - 1; i >= 0; i--) {
-      const bullet = this.alienBullets[i]
+    // ── Bench: bullet-explosion detector (diagnoses unbounded bullet growth) ──
+    if (this.benchRunner && this.bullets.length > 1500) {
+      const w = window as unknown as { __BULLET_DIAG__?: any }
+      if (!w.__BULLET_DIAG__) {
+        w.__BULLET_DIAG__ = {
+          first: performance.now(),
+          samples: [] as { t: number, n: number, delta: number }[],
+          snapshot: {
+            len: this.bullets.length,
+            unique: new Set(this.bullets).size,
+            ages: this.bullets.slice(-3).map((b) => [Number(b.getAge().toFixed(2)), Number(b.getMaxAge().toFixed(2))]),
+            sceneChildren: this.scene.children.length,
+            pool: this.bulletPool ? ((this.bulletPool as { size?: () => number }).size?.() ?? -1) : -1,
+          },
+        }
+      }
+      const diag = w.__BULLET_DIAG__
+      if (diag.samples.length < 120) {
+        diag.samples.push({ t: Math.round(performance.now()), n: this.bullets.length, delta: Number(deltaTime.toFixed(3)) })
+      }
+    }
+
+    // Update alien bullets (same forward-compaction as player bullets)
+    const alienBullets = this.alienBullets
+    let alienBulletWrite = 0
+    for (let i = 0; i < alienBullets.length; i++) {
+      const bullet = alienBullets[i]
       bullet.update(deltaTime, this.particleSystem)
 
       if (bullet.getAge() > bullet.getMaxAge()) {
         this.bulletPool.release(bullet)
-        this.alienBullets.splice(i, 1)
         continue
       }
 
       this.physics.wrapScreen(bullet, bounds.width, bounds.height)
+      alienBullets[alienBulletWrite++] = bullet
+    }
+    alienBullets.length = alienBulletWrite
+
+    // Performance guard: cap live alien bullets (drop oldest)
+    if (this.alienBullets.length > this.MAX_LIVE_ALIEN_BULLETS) {
+      const dropCount = this.alienBullets.length - this.MAX_LIVE_ALIEN_BULLETS
+      for (let i = 0; i < dropCount; i++) {
+        this.bulletPool.release(this.alienBullets[i])
+      }
+      this.alienBullets.splice(0, dropCount)
     }
 
     // Update torpedos
@@ -1646,7 +2072,8 @@ export class Game {
 
       // Apply gravitational pull to asteroids - USE SPATIAL GRID
       const attractionRadius = blackhole.getAttractionRadius()
-      const blackholePos = blackhole.getPosition()
+      // Cached: read repeatedly below and by mergeAsteroid(), which only copies it.
+      const blackholePos = blackhole.getPositionOut(this.cachedBlackHolePos)
 
       // Use spatial grid to find asteroids in range instead of iterating all
       const nearbyAsteroids = this.spatialGrid.getInRegion(
@@ -1660,7 +2087,7 @@ export class Game {
         if (entity.getType() !== 'asteroid') continue
 
         const asteroid = entity as Asteroid
-        const asteroidPos = asteroid.getPosition()
+        const asteroidPos = asteroid.getPositionOut(this.cachedEntityPosition)
         const distance = asteroidPos.distanceTo(blackholePos)
 
         if (distance < attractionRadius) {
@@ -1673,7 +2100,7 @@ export class Game {
           const pullStrength = Math.pow(1 - (distance / attractionRadius), 2) * 50.0
 
           // Get current velocity, add pull force, and set back (reuse cached vector)
-          const currentVel = asteroid.getVelocity()
+          const currentVel = asteroid.getVelocityOut(this.cachedEntityVelocity)
           this.cachedBlackHolePullForce
             .copy(this.cachedBlackHoleDirection)
             .multiplyScalar(pullStrength * deltaTime)
@@ -1723,7 +2150,7 @@ export class Game {
         if (asteroid.isDyingNow()) {
           continue
         }
-        const distance = asteroid.getPosition().distanceTo(blackholePos)
+        const distance = asteroid.getPositionOut(this.cachedEntityPosition).distanceTo(blackholePos)
 
         if (distance < mergeRadius) {
           // Merge small asteroids into larger ones
@@ -1734,6 +2161,10 @@ export class Game {
     if (this.profilingEnabled) this.profileStats.bulletUpdates = performance.now() - _profBulletsStart
 
     // Update particle system
+    if (spinMarks) {
+      performance.mark('u4')
+      this.recordMark('u4', performance.now())
+    }
     this.particleSystem.update(deltaTime)
 
     // Update animated starfield
@@ -1754,29 +2185,48 @@ export class Game {
 
     // Populate spatial grid with all entities for efficient collision detection
     const _profGridStart = this.profilingEnabled ? performance.now() : 0
+    if (spinMarks) {
+      performance.mark('u5')
+      this.recordMark('u5', performance.now())
+    }
     this.updateSpatialGrid()
     if (this.profilingEnabled) this.profileStats.spatialGridRebuild = performance.now() - _profGridStart
 
     // Check collisions (now using spatial grid)
     const _profCollisionStart = this.profilingEnabled ? performance.now() : 0
+    if (spinMarks) {
+      performance.mark('u6')
+      this.recordMark('u6', performance.now())
+    }
     this.checkCollisions()
     if (this.profilingEnabled) this.profileStats.collisionDetection = performance.now() - _profCollisionStart
 
     // Update HUD with active power-ups and asteroids count
-    this.hud.update(this.score, this.lives, this.wave, this.asteroids.length)
-    this.hud.updateActiveEffects(this.ship.getActivePowerUps())
-    
-    // Update boss health bar if boss is alive
-    if (this.boss && !this.boss.isDead()) {
-      this.hud.updateBossHealth(
-        this.boss.getCurrentHealth(),
-        this.boss.getMaxHealth(),
-        this.boss.getPhase(),
-        this.boss.getShieldHits(),
-        this.boss.hasShieldActive()
-      )
-    } else {
-      this.hud.updateBossHealth(0, 0, 0, 0, false) // Hide boss health bar
+    if (!this.benchNoHud) {
+      this.hud.update(this.score, this.lives, this.wave, this.asteroids.length)
+
+      // Refresh the snapshot at 10 Hz: getActivePowerUps() allocates a Map and
+      // one object per effect, while the HUD repaints its DOM at most every
+      // 100 ms anyway. Picking up a power-up forces a refresh next frame.
+      this.activeEffectsRefreshTimer += deltaTime
+      if (this.activeEffectsRefreshTimer >= 0.1) {
+        this.activeEffectsRefreshTimer = 0
+        this.cachedActiveEffects = this.ship.getActivePowerUps()
+      }
+      this.hud.updateActiveEffects(this.cachedActiveEffects)
+
+      // Update boss health bar if boss is alive
+      if (this.boss && !this.boss.isDead()) {
+        this.hud.updateBossHealth(
+          this.boss.getCurrentHealth(),
+          this.boss.getMaxHealth(),
+          this.boss.getPhase(),
+          this.boss.getShieldHits(),
+          this.boss.hasShieldActive()
+        )
+      } else {
+        this.hud.updateBossHealth(0, 0, 0, 0, false) // Hide boss health bar
+      }
     }
 
     // Check if all asteroids are destroyed (including those in death animation)
@@ -1818,47 +2268,264 @@ export class Game {
   }
 
   private updateSpatialGrid() {
-    // Clear and repopulate spatial grid each frame
+    // Clear and repopulate both grids each frame
     this.spatialGrid.clear()
+    this.targetGrid.clear()
 
-    // Add all collision-relevant entities
-    this.asteroids.forEach(a => this.spatialGrid.insert(a))
-    this.aliens.forEach(a => this.spatialGrid.insert(a))
-    this.alienFlocks.forEach(f => this.spatialGrid.insert(f))
-    this.bullets.forEach(b => this.spatialGrid.insert(b))
-    this.torpedos.forEach(t => this.spatialGrid.insert(t))
-    this.homingMissiles.forEach(m => this.spatialGrid.insert(m))
+    // Single pass per entity list: every collision-relevant entity goes into
+    // the broad grid, and everything a projectile can hit goes into the target
+    // grid. (Was two forEach passes per list = 10 closures + double iteration
+    // every frame.) Player bullets are NOT inserted: nothing queries them as
+    // targets — their collisions are driven by the bullet loop against the
+    // targetGrid. With full weapon stacks a 1200-bullet cluster near the ship
+    // would otherwise make every nearby query walk thousands of slots.
+    const asteroids = this.asteroids
+    for (let i = 0; i < asteroids.length; i++) {
+      this.spatialGrid.insert(asteroids[i])
+      this.targetGrid.insert(asteroids[i])
+    }
+    const aliens = this.aliens
+    for (let i = 0; i < aliens.length; i++) {
+      this.spatialGrid.insert(aliens[i])
+      this.targetGrid.insert(aliens[i])
+    }
+    const flocks = this.alienFlocks
+    for (let i = 0; i < flocks.length; i++) {
+      this.spatialGrid.insert(flocks[i])
+      this.targetGrid.insert(flocks[i])
+    }
+    const torpedos = this.torpedos
+    for (let i = 0; i < torpedos.length; i++) {
+      this.spatialGrid.insert(torpedos[i])
+      this.targetGrid.insert(torpedos[i])
+    }
+    const missiles = this.homingMissiles
+    for (let i = 0; i < missiles.length; i++) {
+      this.spatialGrid.insert(missiles[i])
+    }
 
     // Ship needs to be in grid for ship-entity collisions
     this.spatialGrid.insert(this.ship)
 
-    // Boss needs to be in grid for collisions
-    if (this.boss && !this.boss.isDead()) {
-      this.spatialGrid.insert(this.boss)
+    // Boss needs to be in grid for collisions (and in target grid: projectiles
+    // can hit it)
+    const boss = this.boss
+    if (boss && !boss.isDead()) {
+      this.spatialGrid.insert(boss)
+      this.targetGrid.insert(boss)
     }
 
     // Rotating weapon arms (if active)
     const weaponSystem = this.ship.getRotatingWeaponSystem()
     if (weaponSystem) {
-      weaponSystem.getArms().forEach(arm => this.spatialGrid.insert(arm))
+      const arms = weaponSystem.getArms()
+      for (let i = 0; i < arms.length; i++) {
+        this.spatialGrid.insert(arms[i])
+      }
+    }
+  }
+
+
+  // ── Benchmark hooks (src/asteroids/bench) ──────────────────────────────
+  // Intentionally public; only exercised when running ?bench=<scenario>.
+
+  public setBenchInput(input: ShipInput | null): void {
+    this.benchInput = input
+  }
+
+  // Stop the rAF loop entirely (benchmark done): frees the main thread so
+  // the driver's CDP evaluate can run and collect the report.
+  public stopBenchLoop(): void {
+    this.benchLoopStopped = true
+  }
+
+  public benchSetWave(wave: number): void {
+    this.wave = wave
+  }
+
+  public benchSetLives(lives: number): void {
+    this.lives = lives
+  }
+
+  public benchResetField(): void {
+    this.clearLevel()
+    for (let i = this.torpedos.length - 1; i >= 0; i--) this.torpedoPool.release(this.torpedos[i])
+    this.torpedos = []
+    for (let i = this.bombs.length - 1; i >= 0; i--) this.bombPool.release(this.bombs[i])
+    this.bombs = []
+    for (let i = this.homingMissiles.length - 1; i >= 0; i--) this.homingMissilePool.release(this.homingMissiles[i])
+    this.homingMissiles = []
+    for (let i = this.blackholes.length - 1; i >= 0; i--) this.blackHolePool.release(this.blackholes[i])
+    this.blackholes = []
+    this.particleSystem.clear()
+    this.progressingToNextLevel = false
+  }
+
+  public benchSpawnAsteroid(size: AsteroidSize): void {
+    const bounds = this.getScreenBounds()
+    const position = new THREE.Vector3(
+      (Math.random() - 0.5) * (bounds.width - 6),
+      (Math.random() - 0.5) * (bounds.height - 6),
+      0
+    )
+    if (position.distanceTo(this.ship.getPosition()) < 8) {
+      position.x += 12
+    }
+    const asteroid = new Asteroid(size, position, this.wave, false)
+    this.asteroids.push(asteroid)
+    this.scene.add(asteroid.getMesh())
+  }
+
+  public benchSpawnAlien(): void {
+    const bounds = this.getScreenBounds()
+    const side = Math.floor(Math.random() * 4)
+    let x: number
+    let y: number
+    switch (side) {
+      case 0:
+        x = (Math.random() - 0.5) * bounds.width
+        y = bounds.top + 1
+        break
+      case 1:
+        x = (Math.random() - 0.5) * bounds.width
+        y = bounds.bottom - 1
+        break
+      case 2:
+        x = bounds.left + 1
+        y = (Math.random() - 0.5) * bounds.height
+        break
+      default:
+        x = bounds.right - 1
+        y = (Math.random() - 0.5) * bounds.height
+        break
+    }
+    const alien = new AlienShip(new THREE.Vector3(x, y, 0), Math.min(10, 1 + Math.floor(this.wave / 2)))
+    this.aliens.push(alien)
+    this.scene.add(alien.getMesh())
+  }
+
+  public benchSpawnFlock(type: SwarmType, size: number, pattern: FlockPattern): void {
+    const bounds = this.getScreenBounds()
+    const baseX = (Math.random() - 0.5) * bounds.width * 0.6
+    const baseY = bounds.top + 8
+    const swarmId = this.nextSwarmId++
+    for (let i = 0; i < size; i++) {
+      const offset = this.calculateFormationOffset(i, size, 'line', 0)
+      const pos = new THREE.Vector3(baseX + offset.x, baseY + offset.y, 0)
+      const flock = new AlienFlock(pattern, type, pos, size, this.wave, i, swarmId)
+      flock.setBulletPool(this.bulletPool)
+      flock.setTorpedoPool(this.torpedoPool)
+      this.alienFlocks.push(flock)
+      this.scene.add(flock.getMesh())
+    }
+  }
+
+  public benchSpawnTorpedo(): void {
+    const bounds = this.getScreenBounds()
+    const pos = new THREE.Vector3((Math.random() - 0.5) * bounds.width, bounds.top + 1, 0)
+    const torpedo = this.torpedoPool.acquire(pos, this.ship.getPosition(), 0xff3300, 'deadly')
+    this.torpedos.push(torpedo)
+    this.scene.add(torpedo.getMesh())
+  }
+
+  public benchSpawnMissile(): void {
+    const bounds = this.getScreenBounds()
+    const pos = new THREE.Vector3(
+      (Math.random() - 0.5) * (bounds.width - 10),
+      (Math.random() - 0.5) * (bounds.height - 10),
+      0
+    )
+    const missile = this.homingMissilePool.acquire(pos, Math.random() * Math.PI * 2, this.ship.getPosition())
+    this.homingMissiles.push(missile)
+    this.scene.add(missile.getMesh())
+  }
+
+  public benchSpawnBoss(): void {
+    if (this.boss && !this.boss.isDead()) return
+    if (this.boss) {
+      this.scene.remove(this.boss.getMesh())
+      this.scene.remove(this.boss.getShieldMesh())
+    }
+    this.spawnBoss()
+  }
+
+  public benchExplosion(particleCount: number): void {
+    const bounds = this.getScreenBounds()
+    const pos = new THREE.Vector3(
+      (Math.random() - 0.5) * bounds.width,
+      (Math.random() - 0.5) * bounds.height,
+      0
+    )
+    this.particleSystem.createExplosion(pos, 0xff5500, particleCount)
+  }
+
+  public benchApplyPowerups(kinds: BenchPowerupKind[]): void {
+    const duration = 600 // covers the whole bench run
+    for (const kind of kinds) {
+      switch (kind) {
+        case 'rapid':
+          this.ship.activateRapidFire(duration)
+          break
+        case 'spread':
+          this.ship.activateSpreadShot(duration)
+          break
+        case 'longRange':
+          this.ship.activateLongRange(duration)
+          break
+        case 'shield':
+          this.ship.activateTimedShield(duration, 15, this.scene)
+          break
+        case 'multiplier':
+          this.ship.activateScoreMultiplier(duration)
+          break
+        case 'rotating':
+          this.ship.activateRotatingWeapon(duration, this.scene, 3)
+          break
+        case 'rearFire':
+          for (let i = 0; i < 3; i++) this.ship.addBuildup('rearFire')
+          break
+      }
+    }
+  }
+
+  public benchState(): BenchStateCounts {
+    return {
+      boss: !!(this.boss && !this.boss.isDead()),
+      asteroids: this.asteroids.length,
+      aliens: this.aliens.length,
+      flocks: this.alienFlocks.length,
+      bullets: this.bullets.length,
+      alienBullets: this.alienBullets.length,
+      torpedoes: this.torpedos.length,
+      missiles: this.homingMissiles.length,
+      particles: this.particleSystem.getParticleCount(),
+      lights: this.lightPool.getActiveCount(),
+      sceneChildren: this.scene.children.length,
+      drawCalls: this.renderer.info.render.calls,
+      triangles: this.renderer.info.render.triangles,
     }
   }
 
   private checkCollisions() {
-    // Build entity-to-index maps for O(1) lookups (avoid indexOf O(n) calls)
-    const asteroidMap = new Map<Asteroid, number>()
+    // Rebuild entity-to-index maps for O(1) lookups (avoid indexOf O(n) calls).
+    // The Maps are persistent fields; clear() reuses their storage.
+    const asteroidMap = this.asteroidMap
+    asteroidMap.clear()
     for (let i = 0; i < this.asteroids.length; i++) {
       asteroidMap.set(this.asteroids[i], i)
     }
-    const alienMap = new Map<AlienShip, number>()
+    const alienMap = this.alienMap
+    alienMap.clear()
     for (let i = 0; i < this.aliens.length; i++) {
       alienMap.set(this.aliens[i], i)
     }
-    const flockMap = new Map<AlienFlock, number>()
+    const flockMap = this.flockMap
+    flockMap.clear()
     for (let i = 0; i < this.alienFlocks.length; i++) {
       flockMap.set(this.alienFlocks[i], i)
     }
-    const torpedoMap = new Map<Torpedo, number>()
+    const torpedoMap = this.torpedoMap
+    torpedoMap.clear()
     for (let i = 0; i < this.torpedos.length; i++) {
       torpedoMap.set(this.torpedos[i], i)
     }
@@ -1917,7 +2584,7 @@ export class Game {
     // Torpedo-asteroid collisions (torpedos destroy asteroids) - USE SPATIAL GRID
     for (let i = this.torpedos.length - 1; i >= 0; i--) {
       const torpedo = this.torpedos[i]
-      const nearby = this.spatialGrid.getNearby(torpedo)
+      const nearby = this.targetGrid.getNearby(torpedo)
       let torpedoHit = false
 
       for (const entity of nearby) {
@@ -1946,7 +2613,9 @@ export class Game {
     // Bullet collisions - USE SPATIAL GRID FOR MASSIVE PERFORMANCE BOOST
     for (let i = this.bullets.length - 1; i >= 0; i--) {
       const bullet = this.bullets[i]
-      const nearby = this.spatialGrid.getNearby(bullet)
+      // Target grid: non-projectiles only. The full grid would make each
+      // bullet iterate over every other live bullet (O(n²) at high counts).
+      const nearby = this.targetGrid.getNearby(bullet)
       let bulletHit = false
 
       // Check bullet against nearby asteroids only
@@ -2061,7 +2730,7 @@ export class Game {
     // Flock-asteroid collisions (swarms crash into rocks) - USE SPATIAL GRID
     for (let i = this.alienFlocks.length - 1; i >= 0; i--) {
       const flock = this.alienFlocks[i]
-      const nearby = this.spatialGrid.getNearby(flock)
+      const nearby = this.targetGrid.getNearby(flock)
       
       for (const entity of nearby) {
         if (entity === flock) continue
@@ -2087,7 +2756,7 @@ export class Game {
     // Homing missile collisions - USE SPATIAL GRID
     for (let i = this.homingMissiles.length - 1; i >= 0; i--) {
       const missile = this.homingMissiles[i]
-      const nearby = this.spatialGrid.getNearby(missile)
+      const nearby = this.targetGrid.getNearby(missile)
       let missileHit = false
 
       for (const entity of nearby) {
@@ -2247,7 +2916,8 @@ export class Game {
 
     // Asteroid-to-asteroid collisions (elastic physics) - USE SPATIAL GRID
     // Use spatial grid to only check nearby asteroids instead of all pairs (O(n²) -> O(n))
-    const checkedPairs = new Set<string>()
+    const checkedPairs = this.checkedPairKeys
+    checkedPairs.clear()
     for (let i = 0; i < this.asteroids.length; i++) {
       const asteroidA = this.asteroids[i]
       // Skip if asteroid is dying
@@ -2258,18 +2928,16 @@ export class Game {
         // Only check other asteroids
         if (entity.getType() !== 'asteroid') continue
         const asteroidB = entity as Asteroid
-        if (asteroidB === asteroidA || !this.asteroids.includes(asteroidB)) continue
-        if (asteroidB.isDyingNow()) continue
+        if (asteroidB === asteroidA || asteroidB.isDyingNow()) continue
 
-        // Get index of asteroidB for pair key (must be in map since we checked includes above)
+        // O(1) membership via the index map (was an O(n) Array.includes per candidate)
         const asteroidBIndex = asteroidMap.get(asteroidB)
-        if (asteroidBIndex === undefined) continue // Safety check
+        if (asteroidBIndex === undefined) continue // not in the asteroid list
 
-        // Create unique pair key to avoid checking same pair twice
-        const pairKey = i < asteroidBIndex
-          ? `${i},${asteroidBIndex}`
-          : `${asteroidBIndex},${i}`
-        
+        // Create unique numeric pair key to avoid checking same pair twice.
+        // min*4096+max needs no string allocation (max index << 4096).
+        const pairKey = (i < asteroidBIndex ? i * 4096 + asteroidBIndex : asteroidBIndex * 4096 + i)
+
         if (checkedPairs.has(pairKey)) continue
         checkedPairs.add(pairKey)
 
@@ -2286,6 +2954,10 @@ export class Game {
     // Remove power-up from scene and array (including ring)
     powerUp.collect()
     this.powerUps.splice(index, 1)
+
+    // A timed effect (may) have just been added: refresh the HUD snapshot on the
+    // next frame instead of waiting for the 10 Hz tick, so the bar appears at once.
+    this.activeEffectsRefreshTimer = 0.1
 
     // Power-up duration stays constant - don't punish players at high waves!
     const baseDuration = 10
@@ -2505,40 +3177,34 @@ export class Game {
     const shipPos = this.ship.getPosition()
     const shipRotation = this.ship.getRotation()
     const numMissiles = 8
+    // Scratch target: acquire() clones it inside activate() before the next
+    // iteration overwrites it, so one vector serves all eight missiles.
+    const targetPos = this.cachedEntityPosition
 
-    // Find nearest target for each missile
-    const targets: (THREE.Vector3 | undefined)[] = []
-
-    // Prioritize aliens, then flocks, then asteroids
     for (let i = 0; i < numMissiles; i++) {
+      // Target priority unchanged: aliens, then flocks, then asteroids.
+      let target: THREE.Vector3 | undefined
       if (i < this.aliens.length) {
-        targets.push(this.aliens[i].getPosition())
+        target = this.aliens[i].getPositionOut(targetPos)
       } else if (i - this.aliens.length < this.alienFlocks.length) {
-        targets.push(this.alienFlocks[i - this.aliens.length].getPosition())
-      } else {
+        target = this.alienFlocks[i - this.aliens.length].getPositionOut(targetPos)
+      } else if (this.asteroids.length > 0) {
         const asteroidIndex = (i - this.aliens.length - this.alienFlocks.length) % this.asteroids.length
-        if (asteroidIndex < this.asteroids.length) {
-          targets.push(this.asteroids[asteroidIndex].getPosition())
-        } else {
-          targets.push(undefined)
-        }
+        target = this.asteroids[asteroidIndex].getPositionOut(targetPos)
       }
-    }
 
-    for (let i = 0; i < numMissiles; i++) {
       // Spread missiles in a circle around ship's facing direction
       const spreadAngle = (i / numMissiles) * Math.PI * 2
       const missileRotation = shipRotation + spreadAngle
 
-      // Offset spawn position slightly from ship
-      const spawnOffset = new THREE.Vector3(
-        Math.sin(-spreadAngle) * 0.5,
-        Math.cos(-spreadAngle) * 0.5,
-        0
+      // Offset spawn position slightly from ship (scalars: no temp vectors)
+      const spawnPos = new THREE.Vector3(
+        shipPos.x + Math.sin(-spreadAngle) * 0.5,
+        shipPos.y + Math.cos(-spreadAngle) * 0.5,
+        shipPos.z
       )
-      const spawnPos = shipPos.clone().add(spawnOffset)
 
-      const missile = this.homingMissilePool.acquire(spawnPos, missileRotation, targets[i])
+      const missile = this.homingMissilePool.acquire(spawnPos, missileRotation, target)
       this.homingMissiles.push(missile)
       this.scene.add(missile.getMesh())
     }
@@ -2853,9 +3519,21 @@ export class Game {
 
   private triggerGameOver(): void {
     this.gameOver = true
+
+    // Exit fullscreen — browser blocks input focus on overlays in fullscreen mode
+    if (document.fullscreenElement) {
+      document.exitFullscreen()
+      document.body.style.cursor = 'default'
+    }
+
     const isHighScore = this.highScoreManager.save(this.score)
-    const topScores = this.highScoreManager.getTopScores()
-    this.hud.showGameOver(this.score, isHighScore, topScores)
+    if (isHighScore) {
+      // Name prompt overlay appeared — defer HOF until player confirms name
+      this.pendingGameOver = true
+    } else {
+      const topScores = this.highScoreManager.getTopScores()
+      this.hud.showGameOver(this.score, false, topScores)
+    }
   }
 
   private clearLevel() {
@@ -3019,6 +3697,7 @@ export class Game {
 
     if (this.lives <= 0) {
       this.gameOver = true
+      this.highScoreManager.save(this.score)
       this.hud.showGameOver(this.score, false, this.highScoreManager.getTopScores())
     } else {
       // Reset ship position and play respawn sound
@@ -3087,6 +3766,7 @@ export class Game {
 
         if (this.lives <= 0) {
           this.gameOver = true
+          this.highScoreManager.save(this.score)
           this.hud.showGameOver(this.score, false, this.highScoreManager.getTopScores())
         } else {
           // Reset ship position and play respawn sound
@@ -3198,7 +3878,7 @@ export class Game {
   // Celebrate wave progression with sound, screen flash, and visual effects
   private handleBulletAsteroidCollision(bullet: Bullet, asteroid: Asteroid, bulletIndex: number, asteroidIndex: number) {
     // Get bullet velocity before removing it
-    const bulletVelocity = bullet.getVelocity().clone()
+    const bulletVelocity = bullet.getVelocity()
 
     // Remove bullet
     this.bulletPool.release(bullet)
@@ -3461,6 +4141,11 @@ export class Game {
 
     // Reset ship position and state
     this.ship.reset()
+
+    // Drop the cached HUD power-up snapshot so no stale effect bars survive a
+    // restart (the next frame re-reads the fresh, empty set).
+    this.cachedActiveEffects.clear()
+    this.activeEffectsRefreshTimer = 0.1
 
     // Hide pause menu, show welcome screen
     this.pauseMenu.hide()
@@ -4060,6 +4745,7 @@ export class Game {
 
     if (this.lives <= 0) {
       this.gameOver = true
+      this.highScoreManager.save(this.score)
       this.hud.showGameOver(this.score, false, this.highScoreManager.getTopScores())
     } else {
       this.ship.reset()
@@ -4161,7 +4847,7 @@ export class Game {
 
   private handleWeaponArmAsteroidCollision(arm: RotatingWeaponArm, asteroid: Asteroid, asteroidIndex: number, weaponSystem: any): void {
     // Calculate impact velocity from rotating weapon (tangential velocity)
-    const weaponVelocity = arm.getVelocity().clone()
+    const weaponVelocity = arm.getVelocity()
 
     // Deal damage to asteroid with momentum transfer
     const isDestroyed = asteroid.takeDamage(1, weaponVelocity)
@@ -4289,7 +4975,7 @@ export class Game {
 
   private handleMissileAsteroidCollision(missile: HomingMissile, asteroid: Asteroid, missileIndex: number, asteroidIndex: number): void {
     // Get missile velocity before removing it
-    const missileVelocity = missile.getVelocity().clone()
+    const missileVelocity = missile.getVelocity()
 
     // Remove missile
     this.homingMissilePool.release(missile)
@@ -4534,6 +5220,13 @@ export class Game {
   public destroy() {
     if (this.isDestroyed) return
     this.isDestroyed = true
+
+    // Cancel a warm-up that has not started yet (an in-flight one cleans up
+    // after itself; its rejection is caught by the caller).
+    if (this.shaderWarmupTimer !== null) {
+      clearTimeout(this.shaderWarmupTimer)
+      this.shaderWarmupTimer = null
+    }
 
     // Clear all active timeouts to prevent memory leaks
     this.activeTimeouts.forEach(timerId => clearTimeout(timerId))

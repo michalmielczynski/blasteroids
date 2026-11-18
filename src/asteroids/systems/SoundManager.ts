@@ -1,3 +1,16 @@
+export type ExplosionSize = 'xlarge' | 'large' | 'medium' | 'small' | 'tiny'
+
+// Background music tracks, cycled by level. Module scope so the level-change
+// path does not allocate the list; bounded: always these five entries, no
+// matter how high the wave number gets.
+const BACKGROUND_TRACKS = [
+  '/amiga_forever.mp3',
+  '/amiga_forever 02.mp3',
+  '/amiga_forever 03.mp3',
+  '/commodore_64.mp3',
+  '/galactic_memories.mp3'
+] as const
+
 export class SoundManager {
   private audioContext: AudioContext;
   private masterGain: GainNode;
@@ -8,7 +21,24 @@ export class SoundManager {
   private activeSources: Set<AudioBufferSourceNode | OscillatorNode> = new Set();
   private backgroundMusic: HTMLAudioElement | null = null;
   private backgroundMusicSource: MediaElementAudioSourceNode | null = null;
+  // Track the player should be on (and the one actually loaded on the element).
+  // If they differ, a switch is queued in musicSwitchTimer, off the frame.
+  private currentTrackFile: string | null = null;
+  private pendingTrackFile: string | null = null;
+  private musicSwitchTimer: ReturnType<typeof setTimeout> | undefined;
   private activeTimeouts: Set<number> = new Set();
+
+  // Cached noise buffers - regenerating tens of thousands of random samples per
+  // explosion/impact was pure per-event CPU cost
+  private noiseBuffers: Map<number, AudioBuffer> = new Map();
+  private brownNoiseBuffers: Map<number, AudioBuffer> = new Map();
+
+  // Rate limiting / voice budget for one-shot SFX (many hits can land in one frame)
+  private lastPlayTime: Map<string, number> = new Map();
+
+  // Persistent looping thrust voice: playThrust() is called every frame while accelerating
+  private thrustVoice: { source: AudioBufferSourceNode; filter: BiquadFilterNode; gain: GainNode } | null = null;
+  private thrustNextUpdate = 0;
 
   // Dynamic music intensity tracking
   private currentDangerLevel: number = 0;
@@ -38,7 +68,9 @@ export class SoundManager {
     this.pannerNode.connect(this.masterGain);
   }
 
-  // Helper to track setTimeout for cleanup
+  // Helper to track setTimeout for cleanup. Sound voices no longer use timers
+  // (see trackVoice); only the positional pan reset and the ambient drone's
+  // filter modulation still need one, so destroy() can cancel them.
   private trackedSetTimeout(callback: () => void, delay: number): number {
     const timerId = setTimeout(() => {
       this.activeTimeouts.delete(timerId as any)
@@ -49,6 +81,20 @@ export class SoundManager {
   }
 
   public destroy(): void {
+    // Stop the media element too: closing the context alone does not pause it
+    // (also cancels a queued level-change music switch)
+    this.stopBackgroundMusic()
+
+    // Tear down the (now single, session-long) media element pipeline
+    if (this.backgroundMusicSource) {
+      this.backgroundMusicSource.disconnect()
+      this.backgroundMusicSource = null
+    }
+    if (this.backgroundMusic) {
+      this.backgroundMusic.pause()
+      this.backgroundMusic = null
+    }
+
     // Clear all active timeouts
     this.activeTimeouts.forEach(timerId => clearTimeout(timerId))
     this.activeTimeouts.clear()
@@ -64,10 +110,14 @@ export class SoundManager {
     }
   }
 
-  // Create white noise buffer for explosions
+  // Create white noise buffer for explosions (cached per duration)
   private createNoiseBuffer(duration: number): AudioBuffer {
+    const key = Math.round(duration * 20) / 20; // quantize to 50ms buckets
+    const cached = this.noiseBuffers.get(key);
+    if (cached) return cached;
+
     const sampleRate = this.audioContext.sampleRate;
-    const bufferSize = sampleRate * duration;
+    const bufferSize = Math.ceil(sampleRate * key);
     const buffer = this.audioContext.createBuffer(1, bufferSize, sampleRate);
     const data = buffer.getChannelData(0);
 
@@ -75,14 +125,19 @@ export class SoundManager {
       data[i] = Math.random() * 2 - 1;
     }
 
+    if (this.noiseBuffers.size < 24) this.noiseBuffers.set(key, buffer);
     return buffer;
   }
 
   // Create brown noise buffer for thrust sound
   // Brown noise has more bass/low-frequency content than white noise
   private createBrownNoiseBuffer(duration: number): AudioBuffer {
+    const key = Math.round(duration * 20) / 20;
+    const cached = this.brownNoiseBuffers.get(key);
+    if (cached) return cached;
+
     const sampleRate = this.audioContext.sampleRate;
-    const bufferSize = sampleRate * duration;
+    const bufferSize = Math.ceil(sampleRate * key);
     const buffer = this.audioContext.createBuffer(1, bufferSize, sampleRate);
     const data = buffer.getChannelData(0);
 
@@ -95,7 +150,33 @@ export class SoundManager {
       lastOut = brown;
     }
 
+    if (this.brownNoiseBuffers.size < 12) this.brownNoiseBuffers.set(key, buffer);
     return buffer;
+  }
+
+  // Allow at most one instance of a given effect per interval (burst protection)
+  private canPlay(key: string, minIntervalSec: number): boolean {
+    const now = this.audioContext.currentTime;
+    const last = this.lastPlayTime.get(key);
+    if (last !== undefined && now - last < minIntervalSec) return false;
+    this.lastPlayTime.set(key, now);
+    return true;
+  }
+
+  // Keep the number of live oscillators/buffer sources bounded under heavy action
+  private hasVoiceBudget(maxVoices: number): boolean {
+    return this.activeSources.size < maxVoices;
+  }
+
+  // Register a scheduled source for the voice budget. onended runs when the node
+  // actually finishes on the audio clock, so per-sound setTimeout cleanup (one
+  // host timer per voice group) is no longer needed. stopAll()/destroy() release
+  // every voice through the same path when they stop the nodes.
+  private trackVoice(node: AudioBufferSourceNode | OscillatorNode): void {
+    this.activeSources.add(node);
+    node.onended = () => {
+      this.activeSources.delete(node);
+    };
   }
 
   // Play shooting sound with pitch variation and volume proportional to powerups
@@ -107,6 +188,13 @@ export class SoundManager {
   }): void {
     if (this.audioContext.state === 'suspended') {
       this.audioContext.resume();
+    }
+
+    // Multiple shots can resolve in the same frame - collapse them.
+    // Budget first: canPlay() stamps the timestamp, so checking it first would
+    // swallow the rate-limit slot even when the budget rejects the sound.
+    if (!this.hasVoiceBudget(64) || !this.canPlay('shoot', 0.025)) {
+      return;
     }
 
     // If spread shot is active, play watery sound instead
@@ -165,20 +253,29 @@ export class SoundManager {
     gainNode.gain.linearRampToValueAtTime(volume, now + 0.005);
     gainNode.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
 
+    // Crisp attack click on top of the body - one square oscillator through the
+    // existing high-pass makes the shot readable over explosions for ~2 nodes.
+    const clickOsc = this.audioContext.createOscillator();
+    const clickGain = this.audioContext.createGain();
+    clickOsc.type = 'square';
+    clickOsc.frequency.setValueAtTime(2200 + Math.random() * 900, now);
+    clickOsc.frequency.exponentialRampToValueAtTime(700, now + 0.02);
+    clickGain.gain.setValueAtTime(volume * 1.5, now);
+    clickGain.gain.exponentialRampToValueAtTime(0.001, now + 0.025);
+    clickOsc.connect(clickGain);
+    clickGain.connect(filter);
+
     // Play sound
     osc1.start(now);
     osc2.start(now);
+    clickOsc.start(now);
     osc1.stop(now + 0.08);
     osc2.stop(now + 0.08);
+    clickOsc.stop(now + 0.03);
 
-    this.activeSources.add(osc1);
-    this.activeSources.add(osc2);
-
-    // Cleanup
-    this.trackedSetTimeout(() => {
-      this.activeSources.delete(osc1);
-      this.activeSources.delete(osc2);
-    }, 100);
+    this.trackVoice(osc1);
+    this.trackVoice(osc2);
+    this.trackVoice(clickOsc);
   }
 
   // Play powerful spread gun sound - deep, heavy weapon blast
@@ -289,18 +386,10 @@ export class SoundManager {
     crackOsc.start(now);
     crackOsc.stop(now + 0.04);
 
-    this.activeSources.add(bassOsc);
-    this.activeSources.add(midOsc);
-    this.activeSources.add(noiseSource);
-    this.activeSources.add(crackOsc);
-
-    // Cleanup
-    this.trackedSetTimeout(() => {
-      this.activeSources.delete(bassOsc);
-      this.activeSources.delete(midOsc);
-      this.activeSources.delete(noiseSource);
-      this.activeSources.delete(crackOsc);
-    }, duration * 1000 + 50);
+    this.trackVoice(bassOsc);
+    this.trackVoice(midOsc);
+    this.trackVoice(noiseSource);
+    this.trackVoice(crackOsc);
   }
 
   // Deadly torpedo launch — buzzing hum, no pitch sweep (not water-drop)
@@ -345,13 +434,8 @@ export class SoundManager {
     osc1.stop(now + duration);
     lfo.stop(now + duration);
 
-    this.activeSources.add(osc1);
-    this.activeSources.add(lfo);
-
-    this.trackedSetTimeout(() => {
-      this.activeSources.delete(osc1);
-      this.activeSources.delete(lfo);
-    }, duration * 1000 + 50);
+    this.trackVoice(osc1);
+    this.trackVoice(lfo);
   }
 
   // Torpedo launch buzz — parameterized per type (based on playBombBoom)
@@ -408,20 +492,22 @@ export class SoundManager {
     osc1.stop(now + duration);
     lfo.stop(now + duration);
 
-    this.activeSources.add(osc1);
-    this.activeSources.add(lfo);
-
-    this.trackedSetTimeout(() => {
-      this.activeSources.delete(osc1);
-      this.activeSources.delete(lfo);
-    }, duration * 1000 + 50);
+    this.trackVoice(osc1);
+    this.trackVoice(lfo);
   }
 
   // Play rich explosion sound with white noise and sub-bass
   // Size parameter scales the sound: larger asteroids = deeper "DUMM", smaller = higher pitched
-  public playExplosion(size?: 'xlarge' | 'large' | 'medium' | 'small' | 'tiny'): void {
+  public playExplosion(size?: ExplosionSize): void {
     if (this.audioContext.state === 'suspended') {
       this.audioContext.resume();
+    }
+
+    // Chain reactions spawn many simultaneous booms - stack only distinct sizes.
+    // Check the budget before canPlay() so a rejected boom cannot consume the
+    // rate-limit slot (and silence the next one).
+    if (!this.hasVoiceBudget(64) || !this.canPlay(size ? `explosion:${size}` : 'explosion:medium', 0.055)) {
+      return;
     }
 
     const now = this.audioContext.currentTime;
@@ -501,16 +587,20 @@ export class SoundManager {
     const noiseSource = this.audioContext.createBufferSource();
     noiseSource.buffer = noiseBuffer;
 
+    // Buffer is cached, so vary playback rate/detune per instance for variety
+    noiseSource.playbackRate.value = 0.88 + Math.random() * 0.24;
+
     // Create filters for shaping the noise
     const lowPassFilter = this.audioContext.createBiquadFilter();
     lowPassFilter.type = 'lowpass';
-    lowPassFilter.frequency.setValueAtTime(lowPassStart, now);
+    lowPassFilter.frequency.setValueAtTime(lowPassStart * (0.9 + Math.random() * 0.2), now);
     lowPassFilter.frequency.exponentialRampToValueAtTime(lowPassEnd, now + duration);
     lowPassFilter.Q.value = 1;
 
-    // Noise gain envelope
+    // Noise gain envelope (short attack avoids a click on the transient)
     const noiseGain = this.audioContext.createGain();
-    noiseGain.gain.setValueAtTime(noiseGainStart, now);
+    noiseGain.gain.setValueAtTime(0.0001, now);
+    noiseGain.gain.exponentialRampToValueAtTime(noiseGainStart, now + 0.006);
     noiseGain.gain.exponentialRampToValueAtTime(0.001, now + duration);
 
     // Connect noise path
@@ -532,6 +622,21 @@ export class SoundManager {
     subOsc.connect(subGain);
     subGain.connect(this.sfxGain);
 
+    // Short pitched sine thump: the sub layer above is mostly felt, this one is
+    // heard on small speakers and gives the blast its "DUMM". One extra
+    // oscillator per boom (rate-limited), no buffer or sample involved.
+    const thumpOsc = this.audioContext.createOscillator();
+    const thumpGain = this.audioContext.createGain();
+    const thumpStart = subFreqStart * 2.4;
+    thumpOsc.type = 'sine';
+    thumpOsc.frequency.setValueAtTime(thumpStart, now);
+    thumpOsc.frequency.exponentialRampToValueAtTime(thumpStart * 0.45, now + 0.14);
+    thumpGain.gain.setValueAtTime(0.0001, now);
+    thumpGain.gain.exponentialRampToValueAtTime(subGainStart * 0.5, now + 0.004);
+    thumpGain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    thumpOsc.connect(thumpGain);
+    thumpGain.connect(this.sfxGain);
+
     // Add mid-range crack for initial impact (muffled with low-pass filter)
     const crackOsc = this.audioContext.createOscillator();
     const crackGain = this.audioContext.createGain();
@@ -540,6 +645,7 @@ export class SoundManager {
     crackOsc.type = 'sawtooth';
     crackOsc.frequency.setValueAtTime(crackFreqStart, now);
     crackOsc.frequency.exponentialRampToValueAtTime(crackFreqEnd, now + 0.1);
+    crackOsc.detune.setValueAtTime((Math.random() - 0.5) * 120, now); // per-blast character
 
     // Low-pass filter to muffle the crack sound (removes harsh high frequencies)
     crackFilter.type = 'lowpass';
@@ -560,17 +666,13 @@ export class SoundManager {
     subOsc.stop(now + duration);
     crackOsc.start(now);
     crackOsc.stop(now + 0.15);
+    thumpOsc.start(now);
+    thumpOsc.stop(now + 0.18);
 
-    this.activeSources.add(noiseSource);
-    this.activeSources.add(subOsc);
-    this.activeSources.add(crackOsc);
-
-    // Cleanup
-    this.trackedSetTimeout(() => {
-      this.activeSources.delete(noiseSource);
-      this.activeSources.delete(subOsc);
-      this.activeSources.delete(crackOsc);
-    }, duration * 1000 + 100);
+    this.trackVoice(noiseSource);
+    this.trackVoice(subOsc);
+    this.trackVoice(crackOsc);
+    this.trackVoice(thumpOsc);
   }
 
   // Play subtle thrust sound with brown noise
@@ -580,40 +682,46 @@ export class SoundManager {
     }
 
     const now = this.audioContext.currentTime;
-    const duration = 0.15;
 
-    // Create brown noise for deep, subtle rumble
-    const brownNoiseBuffer = this.createBrownNoiseBuffer(duration);
-    const noiseSource = this.audioContext.createBufferSource();
-    noiseSource.buffer = brownNoiseBuffer;
+    // playThrust() is called every frame while accelerating. Instead of building a
+    // new buffer/filter/gain graph 60x per second, drive one persistent looping
+    // voice with a short attack and a decaying tail.
+    if (now < this.thrustNextUpdate) return;
+    this.thrustNextUpdate = now + 0.1;
 
-    // Low-pass filter to emphasize bass rumble
-    const filter = this.audioContext.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.value = 200; // Keep only low frequencies
-    filter.Q.value = 0.5; // Gentle slope
+    let voice = this.thrustVoice;
+    if (!voice) {
+      const source = this.audioContext.createBufferSource();
+      source.buffer = this.createBrownNoiseBuffer(0.5);
+      source.loop = true;
 
-    // Add subtle frequency variation for organic feel
-    filter.frequency.setValueAtTime(180 + Math.random() * 40, now);
+      // Low-pass filter to emphasize bass rumble
+      const filter = this.audioContext.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = 200; // Keep only low frequencies
+      filter.Q.value = 0.5; // Gentle slope
 
-    const noiseGain = this.audioContext.createGain();
-    noiseGain.gain.setValueAtTime(0, now);
-    noiseGain.gain.linearRampToValueAtTime(0.03, now + 0.02); // Very quiet
-    noiseGain.gain.linearRampToValueAtTime(0.02, now + duration * 0.6);
-    noiseGain.gain.linearRampToValueAtTime(0, now + duration);
+      const gain = this.audioContext.createGain();
+      gain.gain.value = 0;
 
-    noiseSource.connect(filter);
-    filter.connect(noiseGain);
-    noiseGain.connect(this.sfxGain);
+      source.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.sfxGain);
+      source.start(now);
 
-    noiseSource.start(now);
-    noiseSource.stop(now + duration);
+      voice = { source, filter, gain };
+      this.thrustVoice = voice;
+    }
 
-    this.activeSources.add(noiseSource);
-
-    this.trackedSetTimeout(() => {
-      this.activeSources.delete(noiseSource);
-    }, duration * 1000 + 50);
+    // Subtle filter wobble keeps it organic. The release tail starts 50ms after
+    // the next scheduled update (this runs every 0.1s): scheduling it at +0.1s
+    // meant frame jitter could open a small gain dip while the key is still
+    // held, which read as an audible tremolo.
+    voice.filter.frequency.setTargetAtTime(180 + Math.random() * 40, now, 0.04);
+    const g = voice.gain.gain;
+    g.cancelScheduledValues(now);
+    g.setTargetAtTime(0.025, now, 0.015);
+    g.setTargetAtTime(0, now + 0.15, 0.05);
   }
 
   // Play sweet "ding" sound when power-up appears
@@ -726,16 +834,9 @@ export class SoundManager {
     shimmerOsc.start(now + 0.05);
     shimmerOsc.stop(now + duration);
 
-    this.activeSources.add(osc1);
-    this.activeSources.add(osc2);
-    this.activeSources.add(shimmerOsc);
-
-    // Cleanup
-    this.trackedSetTimeout(() => {
-      this.activeSources.delete(osc1);
-      this.activeSources.delete(osc2);
-      this.activeSources.delete(shimmerOsc);
-    }, duration * 1000 + 50);
+    this.trackVoice(osc1);
+    this.trackVoice(osc2);
+    this.trackVoice(shimmerOsc);
   }
 
   // Play magical power-up sound with ascending harmonics
@@ -782,11 +883,7 @@ export class SoundManager {
       osc.start(now + delay);
       osc.stop(now + delay + noteDuration);
 
-      this.activeSources.add(osc);
-
-      this.trackedSetTimeout(() => {
-        this.activeSources.delete(osc);
-      }, (delay + noteDuration) * 1000 + 50);
+      this.trackVoice(osc);
     }
 
     // Add sparkle with high-frequency modulation
@@ -817,19 +914,20 @@ export class SoundManager {
     sparkleOsc.stop(now + duration);
     modOsc.stop(now + duration);
 
-    this.activeSources.add(sparkleOsc);
-    this.activeSources.add(modOsc);
-
-    this.trackedSetTimeout(() => {
-      this.activeSources.delete(sparkleOsc);
-      this.activeSources.delete(modOsc);
-    }, duration * 1000 + 50);
+    this.trackVoice(sparkleOsc);
+    this.trackVoice(modOsc);
   }
 
   // Play damage/hit sound with impact
   public playHit(): void {
     if (this.audioContext.state === 'suspended') {
       this.audioContext.resume();
+    }
+
+    // A single frame can report several hits (multi-bullet, boss, alien swarm).
+    // Budget first so a rejected hit cannot consume the rate-limit slot.
+    if (!this.hasVoiceBudget(64) || !this.canPlay('hit', 0.045)) {
+      return;
     }
 
     const now = this.audioContext.currentTime;
@@ -846,6 +944,9 @@ export class SoundManager {
 
     osc1.frequency.setValueAtTime(280, now);
     osc2.frequency.setValueAtTime(420, now);
+
+    // Slight per-instance detune variation so repeated hits do not phase-lock
+    osc2.detune.setValueAtTime((Math.random() - 0.5) * 40, now);
 
     osc1.frequency.exponentialRampToValueAtTime(80, now + duration);
     osc2.frequency.exponentialRampToValueAtTime(120, now + duration);
@@ -867,13 +968,8 @@ export class SoundManager {
     osc1.stop(now + duration);
     osc2.stop(now + duration);
 
-    this.activeSources.add(osc1);
-    this.activeSources.add(osc2);
-
-    this.trackedSetTimeout(() => {
-      this.activeSources.delete(osc1);
-      this.activeSources.delete(osc2);
-    }, duration * 1000 + 50);
+    this.trackVoice(osc1);
+    this.trackVoice(osc2);
   }
 
   // Play death sound - dramatic descending pitch with noise
@@ -939,15 +1035,9 @@ export class SoundManager {
     noiseSource.start(now);
     noiseSource.stop(now + 0.5);
 
-    this.activeSources.add(osc1);
-    this.activeSources.add(osc2);
-    this.activeSources.add(noiseSource);
-
-    this.trackedSetTimeout(() => {
-      this.activeSources.delete(osc1);
-      this.activeSources.delete(osc2);
-      this.activeSources.delete(noiseSource);
-    }, duration * 1000 + 100);
+    this.trackVoice(osc1);
+    this.trackVoice(osc2);
+    this.trackVoice(noiseSource);
   }
 
   // Play respawn sound - ascending, hopeful tone
@@ -992,11 +1082,7 @@ export class SoundManager {
       osc.start(now + delay);
       osc.stop(now + delay + noteDuration);
 
-      this.activeSources.add(osc);
-
-      this.trackedSetTimeout(() => {
-        this.activeSources.delete(osc);
-      }, (delay + noteDuration) * 1000 + 50);
+      this.trackVoice(osc);
     }
 
     // Add shimmer effect
@@ -1017,11 +1103,7 @@ export class SoundManager {
     shimmerOsc.start(now);
     shimmerOsc.stop(now + duration);
 
-    this.activeSources.add(shimmerOsc);
-
-    this.trackedSetTimeout(() => {
-      this.activeSources.delete(shimmerOsc);
-    }, duration * 1000 + 50);
+    this.trackVoice(shimmerOsc);
   }
 
   // Simplified background music (ambient drone)
@@ -1179,18 +1261,10 @@ export class SoundManager {
     whistleOsc.start(now + 0.1);
     whistleOsc.stop(now + duration);
 
-    this.activeSources.add(ignitionOsc);
-    this.activeSources.add(noiseSource);
-    this.activeSources.add(engineOsc);
-    this.activeSources.add(whistleOsc);
-
-    // Cleanup
-    this.trackedSetTimeout(() => {
-      this.activeSources.delete(ignitionOsc);
-      this.activeSources.delete(noiseSource);
-      this.activeSources.delete(engineOsc);
-      this.activeSources.delete(whistleOsc);
-    }, duration * 1000 + 100);
+    this.trackVoice(ignitionOsc);
+    this.trackVoice(noiseSource);
+    this.trackVoice(engineOsc);
+    this.trackVoice(whistleOsc);
   }
 
   // Play subtle swarm warning sound - similar to alien buzz but slightly different
@@ -1242,14 +1316,8 @@ export class SoundManager {
     lfo.start(now);
     lfo.stop(now + duration);
 
-    this.activeSources.add(carrier);
-    this.activeSources.add(lfo);
-
-    // Cleanup
-    this.trackedSetTimeout(() => {
-      this.activeSources.delete(carrier);
-      this.activeSources.delete(lfo);
-    }, duration * 1000 + 100);
+    this.trackVoice(carrier);
+    this.trackVoice(lfo);
   }
 
   // Play alien buzz sound - short, distinctive buzz for single alien arrival
@@ -1301,14 +1369,8 @@ export class SoundManager {
     lfo.start(now);
     lfo.stop(now + duration);
 
-    this.activeSources.add(carrier);
-    this.activeSources.add(lfo);
-
-    // Cleanup
-    this.trackedSetTimeout(() => {
-      this.activeSources.delete(carrier);
-      this.activeSources.delete(lfo);
-    }, duration * 1000 + 100);
+    this.trackVoice(carrier);
+    this.trackVoice(lfo);
   }
 
   // Play welcoming title screen sound - grand, inviting fanfare
@@ -1354,11 +1416,7 @@ export class SoundManager {
       osc.start(now + note.delay);
       osc.stop(now + note.delay + note.duration);
 
-      this.activeSources.add(osc);
-
-      this.trackedSetTimeout(() => {
-        this.activeSources.delete(osc);
-      }, (note.delay + note.duration) * 1000 + 50);
+      this.trackVoice(osc);
     });
 
     // Add bright sparkle overtones
@@ -1385,11 +1443,7 @@ export class SoundManager {
     sparkleOsc.start(now + 0.5);
     sparkleOsc.stop(now + duration);
 
-    this.activeSources.add(sparkleOsc);
-
-    this.trackedSetTimeout(() => {
-      this.activeSources.delete(sparkleOsc);
-    }, duration * 1000 + 50);
+    this.trackVoice(sparkleOsc);
   }
 
   // Play triumphant level-up sound - celebratory fanfare for wave progression
@@ -1435,11 +1489,7 @@ export class SoundManager {
       osc.start(now + note.delay);
       osc.stop(now + note.delay + note.duration);
 
-      this.activeSources.add(osc);
-
-      this.trackedSetTimeout(() => {
-        this.activeSources.delete(osc);
-      }, (note.delay + note.duration) * 1000 + 50);
+      this.trackVoice(osc);
     });
 
     // Add bright victory sparkles - multiple layers
@@ -1469,11 +1519,7 @@ export class SoundManager {
       sparkleOsc.start(now + delay);
       sparkleOsc.stop(now + delay + sparkleDuration);
 
-      this.activeSources.add(sparkleOsc);
-
-      this.trackedSetTimeout(() => {
-        this.activeSources.delete(sparkleOsc);
-      }, (delay + sparkleDuration) * 1000 + 50);
+      this.trackVoice(sparkleOsc);
     }
 
     // Add triumphant brass-like layer for fanfare feel
@@ -1501,17 +1547,20 @@ export class SoundManager {
     fanfareOsc.start(now + 0.15);
     fanfareOsc.stop(now + duration);
 
-    this.activeSources.add(fanfareOsc);
-
-    this.trackedSetTimeout(() => {
-      this.activeSources.delete(fanfareOsc);
-    }, duration * 1000 + 50);
+    this.trackVoice(fanfareOsc);
   }
 
-  // Play asteroid collision sound - quiet, muffled "dum" on low frequencies
-  public playAsteroidCollision(relativeSpeed?: number): void {
+  // Play asteroid impact sound - short filtered-noise thud plus a low "dum".
+  // `size` pitches the noise: a tiny fragment ticks, a large rock thuds.
+  public playAsteroidCollision(relativeSpeed?: number, size?: ExplosionSize): void {
     if (this.audioContext.state === 'suspended') {
       this.audioContext.resume();
+    }
+
+    // Cluster collisions can resolve in the same frame - one thud suffices.
+    // Budget first so a rejected thud cannot consume the rate-limit slot.
+    if (!this.hasVoiceBudget(64) || !this.canPlay('collision', 0.05)) {
+      return;
     }
 
     const now = this.audioContext.currentTime;
@@ -1522,14 +1571,25 @@ export class SoundManager {
     const volumeScale = Math.min(speed / 5.0, 1.0); // Cap at 1.0
     const freqScale = 0.8 + volumeScale * 0.4; // 0.8x to 1.2x frequency based on speed
 
+    // Size sets the noise cutoff (the audible "pitch" of the impact)
+    let sizePitch = 1;
+    let noiseCutoff = 240;
+    let noiseLevel = 0.05;
+    switch (size) {
+      case 'xlarge': sizePitch = 0.8; noiseCutoff = 150; noiseLevel = 0.06; break
+      case 'large': sizePitch = 0.9; noiseCutoff = 190; noiseLevel = 0.055; break
+      case 'small': sizePitch = 1.15; noiseCutoff = 360; noiseLevel = 0.042; break
+      case 'tiny': sizePitch = 1.3; noiseCutoff = 520; noiseLevel = 0.035; break
+    }
+
     // Deep, muffled bass "dum" - very low frequency
     const bassOsc = this.audioContext.createOscillator();
     const bassGain = this.audioContext.createGain();
     const bassFilter = this.audioContext.createBiquadFilter();
 
     bassOsc.type = 'sine'; // Smooth, clean tone
-    bassOsc.frequency.setValueAtTime(40 * freqScale, now); // Very low, deep
-    bassOsc.frequency.exponentialRampToValueAtTime(25 * freqScale, now + duration); // Drop even lower
+    bassOsc.frequency.setValueAtTime(40 * freqScale * sizePitch, now); // Very low, deep
+    bassOsc.frequency.exponentialRampToValueAtTime(25 * freqScale * sizePitch, now + duration); // Drop even lower
 
     // Low-pass filter to muffle and make it sound distant/subdued
     bassFilter.type = 'lowpass';
@@ -1545,19 +1605,22 @@ export class SoundManager {
     bassFilter.connect(bassGain);
     bassGain.connect(this.sfxGain);
 
-    // Add subtle noise layer for texture (very quiet)
+    // Filtered noise layer: this is what makes the hit read as rock; the
+    // cutoff tracks the asteroid size instead of being a fixed 150 Hz.
     const noiseBuffer = this.createNoiseBuffer(duration * 0.5);
     const noiseSource = this.audioContext.createBufferSource();
     noiseSource.buffer = noiseBuffer;
+    noiseSource.playbackRate.value = 0.9 + Math.random() * 0.2;
 
     const noiseFilter = this.audioContext.createBiquadFilter();
     noiseFilter.type = 'lowpass';
-    noiseFilter.frequency.setValueAtTime(150, now); // Very low cutoff
-    noiseFilter.Q.value = 0.5;
+    noiseFilter.frequency.setValueAtTime(noiseCutoff * freqScale, now);
+    noiseFilter.frequency.exponentialRampToValueAtTime(noiseCutoff * 0.55, now + duration * 0.5);
+    noiseFilter.Q.value = 1.2;
 
     const noiseGain = this.audioContext.createGain();
     noiseGain.gain.setValueAtTime(0, now);
-    noiseGain.gain.linearRampToValueAtTime(0.03 * volumeScale, now + 0.005); // Even quieter
+    noiseGain.gain.linearRampToValueAtTime(noiseLevel * volumeScale, now + 0.005);
     noiseGain.gain.exponentialRampToValueAtTime(0.001, now + duration * 0.5);
 
     noiseSource.connect(noiseFilter);
@@ -1570,14 +1633,8 @@ export class SoundManager {
     noiseSource.start(now);
     noiseSource.stop(now + duration * 0.5);
 
-    this.activeSources.add(bassOsc);
-    this.activeSources.add(noiseSource);
-
-    // Cleanup
-    this.trackedSetTimeout(() => {
-      this.activeSources.delete(bassOsc);
-      this.activeSources.delete(noiseSource);
-    }, duration * 1000 + 50);
+    this.trackVoice(bassOsc);
+    this.trackVoice(noiseSource);
   }
 
   // Play black hole sound - deep gravitational warping with oscillating tone
@@ -1656,18 +1713,10 @@ export class SoundManager {
     highOsc.start(now + 0.8);
     highOsc.stop(now + duration);
 
-    this.activeSources.add(deepOsc);
-    this.activeSources.add(midOsc);
-    this.activeSources.add(lfo);
-    this.activeSources.add(highOsc);
-
-    // Cleanup
-    this.trackedSetTimeout(() => {
-      this.activeSources.delete(deepOsc);
-      this.activeSources.delete(midOsc);
-      this.activeSources.delete(lfo);
-      this.activeSources.delete(highOsc);
-    }, duration * 1000 + 100);
+    this.trackVoice(deepOsc);
+    this.trackVoice(midOsc);
+    this.trackVoice(lfo);
+    this.trackVoice(highOsc);
   }
 
   // Torpedo launch — buzzing hum, no pitch sweep (not water-drop)
@@ -1712,13 +1761,8 @@ export class SoundManager {
     osc1.stop(now + duration);
     lfo.stop(now + duration);
 
-    this.activeSources.add(osc1);
-    this.activeSources.add(lfo);
-
-    this.trackedSetTimeout(() => {
-      this.activeSources.delete(osc1);
-      this.activeSources.delete(lfo);
-    }, duration * 1000 + 50);
+    this.trackVoice(osc1);
+    this.trackVoice(lfo);
   }
 
   // Freeze hit sound - icy shattering effect with deep rumble
@@ -1769,13 +1813,8 @@ export class SoundManager {
     osc1.stop(now + duration);
     osc2.stop(now + duration);
 
-    this.activeSources.add(osc1);
-    this.activeSources.add(osc2);
-
-    this.trackedSetTimeout(() => {
-      this.activeSources.delete(osc1);
-      this.activeSources.delete(osc2);
-    }, duration * 1000 + 50);
+    this.trackVoice(osc1);
+    this.trackVoice(osc2);
   }
 
   // Happy pickup sound for rapid fire powerup - fast ascending arpeggio
@@ -1804,9 +1843,7 @@ export class SoundManager {
       gain.connect(this.sfxGain);
       osc.start(t);
       osc.stop(t + 0.15);
-      this.activeSources.add(osc);
-
-      this.trackedSetTimeout(() => this.activeSources.delete(osc), (i * 0.06 + 0.15) * 1000 + 50);
+      this.trackVoice(osc);
     });
   }
 
@@ -1837,9 +1874,7 @@ export class SoundManager {
       gain.connect(this.sfxGain);
       osc.start(t);
       osc.stop(t + 0.4);
-      this.activeSources.add(osc);
-
-      this.trackedSetTimeout(() => this.activeSources.delete(osc), (i * 0.04 + 0.4) * 1000 + 50);
+      this.trackVoice(osc);
     });
 
     // Sparkle on top
@@ -1854,9 +1889,7 @@ export class SoundManager {
     sparkleGain.connect(this.sfxGain);
     sparkle.start(now + 0.15);
     sparkle.stop(now + 0.5);
-    this.activeSources.add(sparkle);
-
-    this.trackedSetTimeout(() => this.activeSources.delete(sparkle), 550);
+    this.trackVoice(sparkle);
   }
 
   // Happy pickup sound for long range powerup - soaring ascending tone
@@ -1898,56 +1931,84 @@ export class SoundManager {
     osc.stop(now + 0.6);
     vibrato.stop(now + 0.6);
 
-    this.activeSources.add(osc);
-    this.activeSources.add(vibrato);
-
-    this.trackedSetTimeout(() => {
-      this.activeSources.delete(osc);
-      this.activeSources.delete(vibrato);
-    }, 650);
+    this.trackVoice(osc);
+    this.trackVoice(vibrato);
   }
 
-  // Load and play MP3 background music from public folder
-  // Cycles through all background music tracks in the public folder based on the current level
+  // Switch the background music track for the given level.
+  // Cycles through all background music tracks in the public folder.
+  //
+  // Performance note (level-change stall): this used to build a brand new
+  // <audio> element, call createMediaElementSource() on it and start playback
+  // synchronously on the wave-transition frame - the same task that spawns the
+  // new level's asteroids, boss and aliens. Creating a media source installs a
+  // new media pipeline and starts network + demux work, which is exactly what
+  // must not happen on that frame. The element and its single
+  // MediaElementAudioSourceNode are now created once and re-used; only `src`
+  // changes, and the swap is queued in a macrotask so the browser can paint
+  // the frame that spawned the level first. Decoding is left to the media
+  // pipeline (off the main thread) - nothing is decoded or synthesized here.
   public playBackgroundMusicMP3(level: number = 1): void {
-    // Determine which track to play based on level, cycling through all available tracks
-    const tracks = [
-      '/amiga_forever.mp3',
-      '/amiga_forever 02.mp3',
-      '/amiga_forever 03.mp3',
-      '/commodore_64.mp3',
-      '/galactic_memories.mp3'
-    ];
-    const trackFile = tracks[(level - 1) % tracks.length];
+    const trackFile = BACKGROUND_TRACKS[(level - 1) % BACKGROUND_TRACKS.length]
+    this.queueBackgroundMusicSwitch(trackFile)
+  }
 
-    // If music is already playing the correct track, don't restart
-    if (this.backgroundMusic && this.backgroundMusic.src.endsWith(trackFile)) {
-      return;
+  private queueBackgroundMusicSwitch(trackFile: string): void {
+    // Already playing / already queued this track: nothing to do. Comparing the
+    // stored filename instead of audio.src avoids URL-encoding differences for
+    // track names containing spaces.
+    if (this.pendingTrackFile === trackFile) return
+    if (this.pendingTrackFile === null && this.currentTrackFile === trackFile) return
+    this.pendingTrackFile = trackFile
+    if (this.musicSwitchTimer !== undefined) {
+      clearTimeout(this.musicSwitchTimer)
+    }
+    this.musicSwitchTimer = setTimeout(() => {
+      this.musicSwitchTimer = undefined
+      const next = this.pendingTrackFile
+      this.pendingTrackFile = null
+      if (next === null || next === this.currentTrackFile) return
+      this.applyBackgroundMusicTrack(next)
+    }, 0)
+  }
+
+  private applyBackgroundMusicTrack(trackFile: string): void {
+    this.currentTrackFile = trackFile
+
+    let el = this.backgroundMusic
+    if (!el) {
+      el = new Audio()
+      el.loop = true
+      el.volume = 0.25; // 25% volume as requested
+      // A media element can only ever have ONE MediaElementAudioSourceNode;
+      // creating a new one per level (as the old code did, because it also
+      // created a new element per level) is both a synchronous setup cost on
+      // the level frame and a way to leak media pipelines.
+      this.backgroundMusic = el
+      this.backgroundMusicSource = this.audioContext.createMediaElementSource(el)
+      this.backgroundMusicSource.connect(this.musicGain)
     }
 
-    // Stop current music if playing
-    if (this.backgroundMusic) {
-      this.backgroundMusic.pause();
-      this.backgroundMusic.currentTime = 0;
-    }
-
-    // Create new audio element with selected track
-    this.backgroundMusic = new Audio(trackFile);
-    this.backgroundMusic.loop = true;
-    this.backgroundMusic.volume = 0.25; // 25% volume as requested
-
-    // Create new media source (must create new one for each Audio element)
-    this.backgroundMusicSource = this.audioContext.createMediaElementSource(this.backgroundMusic);
-    this.backgroundMusicSource.connect(this.musicGain);
-
-    // Start playing
-    this.backgroundMusic.play().catch(error => {
-      console.warn('Failed to play background music:', error);
-    });
+    el.pause()
+    el.src = trackFile
+    el.currentTime = 0
+    el.play().catch(error => {
+      console.warn('Failed to play background music:', error)
+    })
   }
 
   // Stop background music (resets to beginning)
   public stopBackgroundMusic(): void {
+    // Drop a queued level-up switch: an explicit stop (back to the title
+    // screen, destroy) must not be undone by a timer that fires a moment later.
+    if (this.musicSwitchTimer !== undefined) {
+      clearTimeout(this.musicSwitchTimer);
+      this.musicSwitchTimer = undefined;
+    }
+    this.pendingTrackFile = null;
+    // Clearing the loaded track makes the next playBackgroundMusicMP3() restart
+    // it from the top, which is what "stop" meant for the old per-level element.
+    this.currentTrackFile = null;
     if (this.backgroundMusic) {
       this.backgroundMusic.pause();
       this.backgroundMusic.currentTime = 0;
@@ -1986,6 +2047,19 @@ export class SoundManager {
 
   // Clean up all active sounds
   public stopAll(): void {
+    // Persistent thrust voice is not in activeSources
+    if (this.thrustVoice) {
+      try {
+        this.thrustVoice.gain.gain.cancelScheduledValues(0);
+        this.thrustVoice.gain.gain.value = 0;
+        this.thrustVoice.source.stop();
+      } catch (e) {
+        // Source might already be stopped
+      }
+      this.thrustVoice = null;
+      this.thrustNextUpdate = 0;
+    }
+
     this.activeSources.forEach(source => {
       try {
         source.stop();
@@ -2008,18 +2082,23 @@ export class SoundManager {
     this.setPan(0);
   }
 
-  // Play an SFX with positional panning based on screen position
-  public playPositionalSfx(soundName: string, screenX: number, screenWidth: number): void {
+  // Play an SFX with positional panning based on screen position.
+  // `size` is forwarded to playExplosion() so an impact's pitch/length can
+  // follow the thing that was destroyed (callers currently omit it).
+  public playPositionalSfx(soundName: string, screenX: number, screenWidth: number, size?: ExplosionSize): void {
     const pan = (screenX / screenWidth) * 2 - 1;
     this.setPan(pan);
 
     switch (soundName) {
       case 'explosion':
-        this.playExplosion();
-        break;
+        this.playExplosion(size);
+        break
+      case 'impact':
+        this.playAsteroidCollision(undefined, size);
+        break
       case 'hit':
         this.playHit();
-        break;
+        break
       default:
         console.warn(`Unknown positional SFX sound: ${soundName}`);
         this.resetPan();

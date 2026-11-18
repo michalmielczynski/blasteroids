@@ -24,8 +24,27 @@ export abstract class Entity {
     return this.position.clone()
   }
 
+  /**
+   * Zero-allocation variant of getPosition(): copies into the caller's vector.
+   * Hot loops (spatial grid, collision) use this to avoid a per-call Vector3.
+   */
+  public getPositionOut(target: THREE.Vector3): THREE.Vector3 {
+    target.copy(this.position)
+    return target
+  }
+
   public getVelocity(): THREE.Vector3 {
     return this.velocity.clone()
+  }
+
+  /**
+   * Zero-allocation variant of getVelocity(): copies into the caller's vector.
+   * Same contract as getPositionOut() — the caller owns the target and must not
+   * assume the returned vector is stable across other entity calls.
+   */
+  public getVelocityOut(target: THREE.Vector3): THREE.Vector3 {
+    target.copy(this.velocity)
+    return target
   }
 
   public getRotation(): number {

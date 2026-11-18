@@ -128,8 +128,10 @@ export class RotatingWeaponSystem {
   public update(deltaTime: number, centerPosition: THREE.Vector3) {
     this.centerPosition.copy(centerPosition)
 
-    for (const arm of this.arms) {
-      arm.update(deltaTime, this.centerPosition)
+    // Indexed loop: for..of allocated an array iterator object every frame
+    const arms = this.arms
+    for (let i = 0; i < arms.length; i++) {
+      arms[i].update(deltaTime, this.centerPosition)
     }
   }
 

@@ -68,23 +68,34 @@ export class WaveManager {
     this.playMusicWave = playMusicWave
   }
 
+  /** True if at least one asteroid is still alive. Zero-alloc, early-exits on the first live one. */
+  private hasLiveAsteroids(): boolean {
+    const asteroids = this.getAsteroids()
+    for (let i = 0; i < asteroids.length; i++) {
+      if (!asteroids[i].isDyingNow()) return true
+    }
+    return false
+  }
+
   /** Check if all entities are cleared and trigger next wave. */
   public checkForLevelCompletion(): void {
-    const activeAsteroids = this.getAsteroids().filter(a => !a.isDyingNow())
-    const bossAlive = this.getBoss() && !this.getBoss()!.isDead()
-    const isBossWave = this.getWave() % 5 === 0 && this.getWave() >= 5
+    // Cheap gates first: these conditions already made the old code fall through to
+    // exactly the same no-op, so testing them up front skips the per-frame asteroid
+    // scan during the 1.5s transition, game over and the menu.
+    if (this.getGameOver() || !this.getGameStarted() || this.getProgressingToNextLevel()) return
+
+    const boss = this.getBoss()
+    const bossAlive = boss !== null && !boss.isDead()
+    const wave = this.getWave()
+    const isBossWave = wave % 5 === 0 && wave >= 5
 
     const canProceed = isBossWave
-      ? (this.getBoss() !== null && !bossAlive && !this.getProgressingToNextLevel())
-      : (activeAsteroids.length === 0 && this.getBombs().length === 0 && !bossAlive && !this.getProgressingToNextLevel())
+      ? (boss !== null && !bossAlive)
+      : (!this.hasLiveAsteroids() && this.getBombs().length === 0 && !bossAlive)
 
-    // Debug logging for level completion - ALWAYS log when rocks are cleared
-    if (activeAsteroids.length <= 5 || Math.random() < 0.1) {
-      console.log(`[WAVE] wave=${this.getWave()} rocks=${activeAsteroids.length} bombs=${this.getBombs().length} bossAlive=${bossAlive} progressing=${this.getProgressingToNextLevel()} gameStarted=${this.getGameStarted()} gameOver=${this.getGameOver()} canProceed=${canProceed}`)
-    }
-
+    // (Debug per-frame console.log removed here: it ran on most frames,
+    // allocated a string per frame and stalled the renderer under CDP.)
     if (!canProceed) return
-    if (this.getGameOver() || !this.getGameStarted()) return
 
     this.setProgressingToNextLevel(true)
 

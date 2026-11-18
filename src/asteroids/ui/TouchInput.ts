@@ -12,6 +12,8 @@ export class TouchInputManager {
   private joystickActive: boolean = false
   private joystickCenterX: number = 0
   private joystickCenterY: number = 0
+  private lastKnobX: number = Number.POSITIVE_INFINITY
+  private lastKnobY: number = Number.POSITIVE_INFINITY
   private readonly JOYSTICK_MAX_RADIUS: number = 25
 
   // Touch event references for cleanup
@@ -20,7 +22,7 @@ export class TouchInputManager {
   private touchEndHandler?: (e: TouchEvent) => void
   private fireTouchStartHandler?: (e: TouchEvent) => void
   private fireTouchEndHandler?: (e: TouchEvent) => void
-  private pauseClickHandler?: () => void
+  private pauseClickHandler?: (e: Event) => void
 
   // Screen size threshold for showing controls
   private readonly SCREEN_WIDTH_THRESHOLD: number = 768
@@ -35,6 +37,10 @@ export class TouchInputManager {
   }
 
   enable(input: Input): void {
+    // Tear down any previous instance first: a second enable() used to build a
+    // new container while the old one and its document-level touchmove/touchend
+    // listeners stayed attached (leak + duplicate joystick handling).
+    this.disable()
     this.input = input
 
     if (!this.shouldShowControls()) return
@@ -171,11 +177,14 @@ export class TouchInputManager {
     }
 
     // Pause button click/touch
-    this.pauseClickHandler = () => {
-      if (this.input) {
-        const event = new KeyboardEvent('keydown', { code: 'Escape' })
-        window.dispatchEvent(event)
-      }
+    // A tap fires touchend *and* a synthesized click; toggling on both paused
+    // and instantly unpaused the game (the menu just flashed). preventDefault
+    // on touchend suppresses the follow-up click: one tap = one toggle.
+    this.pauseClickHandler = (e: Event) => {
+      e.preventDefault()
+      if (!this.input) return
+      const event = new KeyboardEvent('keydown', { code: 'Escape' })
+      window.dispatchEvent(event)
     }
 
     this.joystickBase!.addEventListener('touchstart', this.touchStartHandler, { passive: false })
@@ -188,7 +197,9 @@ export class TouchInputManager {
 
     if (this.pauseButton) {
       this.pauseButton.addEventListener('click', this.pauseClickHandler)
-      this.pauseButton.addEventListener('touchend', this.pauseClickHandler)
+      // passive:false — the handler preventDefaults touchend to cancel the
+      // synthesized click (see above).
+      this.pauseButton.addEventListener('touchend', this.pauseClickHandler, { passive: false })
     }
   }
 
@@ -214,6 +225,15 @@ export class TouchInputManager {
       this.pauseButton.removeEventListener('touchend', this.pauseClickHandler)
     }
 
+    // Drop the handler references too: keeping them kept the removed nodes
+    // (and this manager) reachable from their closures.
+    this.touchStartHandler = undefined
+    this.touchMoveHandler = undefined
+    this.touchEndHandler = undefined
+    this.fireTouchStartHandler = undefined
+    this.fireTouchEndHandler = undefined
+    this.pauseClickHandler = undefined
+
     this.joystickActive = false
   }
 
@@ -238,6 +258,8 @@ export class TouchInputManager {
 
     this.joystickActive = false
     this.joystickKnob.style.transform = 'translate(-50%, -50%)'
+    this.lastKnobX = Number.POSITIVE_INFINITY
+    this.lastKnobY = Number.POSITIVE_INFINITY
     this.input.setTouchThrust(0)
     this.input.setTouchRotation(0)
   }
@@ -259,7 +281,13 @@ export class TouchInputManager {
     const knobX = dx * ratio
     const knobY = dy * ratio
 
-    this.joystickKnob.style.transform = `translate(calc(-50% + ${knobX}px), calc(-50% + ${knobY}px))`
+    // Style writes on every touchmove force a style recalc; sub-pixel repeats
+    // (finger held still / jitter within 0.5px) are indistinguishable visually.
+    if (Math.abs(knobX - this.lastKnobX) > 0.5 || Math.abs(knobY - this.lastKnobY) > 0.5) {
+      this.joystickKnob.style.transform = `translate(calc(-50% + ${knobX}px), calc(-50% + ${knobY}px))`
+      this.lastKnobX = knobX
+      this.lastKnobY = knobY
+    }
 
     // Map joystick input to game controls:
     // Y-axis (up/down) -> thrust (push up = negative dy = thrust)

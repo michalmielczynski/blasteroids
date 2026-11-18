@@ -1,15 +1,27 @@
 import * as THREE from 'three'
 import { Entity, type EntityType } from './Entity'
 
+// Event horizon + both accretion disks are fixed-size, so one set of geometries
+// serves every black hole. Built once at module load instead of inside
+// createMesh(); the pool reuses instances, but a second/third black hole would
+// otherwise still have paid three geometry creations plus GPU uploads mid-game.
+// Shared, so no BlackHole may dispose them.
+const CORE_GEOMETRY = new THREE.SphereGeometry(1.2, 16, 16)
+const INNER_RING_GEOMETRY = new THREE.TorusGeometry(1.8, 0.3, 8, 32)
+const OUTER_RING_GEOMETRY = new THREE.TorusGeometry(2.8, 0.2, 8, 32)
+
 export class BlackHole extends Entity {
   private lifetime!: number
   private maxLifetime: number = 10.0 // 10 seconds active
   private rotationSpeed!: number
   private pulseSpeed!: number
+  // Per-instance on purpose: all three pulse/fade from this hole's own animTime
+  // and lifetime, and up to three holes can be alive at once (pool size 3).
   private material!: THREE.MeshStandardMaterial
   private innerRing!: THREE.Mesh
   private outerRing!: THREE.Mesh
   private attractionRadius: number = 25.0 // Attracts asteroids within 25 units
+  private animTime: number = 0 // Local clock (avoids a performance.now() call per frame)
 
   constructor() {
     super()
@@ -29,6 +41,11 @@ export class BlackHole extends Entity {
         this.mesh.position.copy(this.position)
       }
     }
+
+    // Pool reuse: a previous life faded the core out, restore it (otherwise a
+    // re-acquired black hole shows rings around an invisible event horizon).
+    this.material.opacity = 1
+    this.material.transparent = false
   }
 
   public deactivate(): void {
@@ -40,7 +57,6 @@ export class BlackHole extends Entity {
 
   private createMesh() {
     // Create central dark sphere (event horizon)
-    const coreGeometry = new THREE.SphereGeometry(1.2, 16, 16)
     this.material = new THREE.MeshStandardMaterial({
       color: 0x0a0a0a, // Near-black
       emissive: 0x220044, // Deep purple glow
@@ -49,11 +65,10 @@ export class BlackHole extends Entity {
       roughness: 0.2,
     })
 
-    this.mesh = new THREE.Mesh(coreGeometry, this.material)
+    this.mesh = new THREE.Mesh(CORE_GEOMETRY, this.material)
     this.mesh.position.copy(this.position)
 
     // Create inner accretion disk
-    const innerRingGeometry = new THREE.TorusGeometry(1.8, 0.3, 8, 32)
     const innerRingMaterial = new THREE.MeshStandardMaterial({
       color: 0x4400ff,
       emissive: 0x4400ff,
@@ -61,11 +76,10 @@ export class BlackHole extends Entity {
       transparent: true,
       opacity: 0.8,
     })
-    this.innerRing = new THREE.Mesh(innerRingGeometry, innerRingMaterial)
+    this.innerRing = new THREE.Mesh(INNER_RING_GEOMETRY, innerRingMaterial)
     this.innerRing.rotation.x = Math.PI / 2
 
     // Create outer accretion disk
-    const outerRingGeometry = new THREE.TorusGeometry(2.8, 0.2, 8, 32)
     const outerRingMaterial = new THREE.MeshStandardMaterial({
       color: 0x8800ff,
       emissive: 0x8800ff,
@@ -73,7 +87,7 @@ export class BlackHole extends Entity {
       transparent: true,
       opacity: 0.5,
     })
-    this.outerRing = new THREE.Mesh(outerRingGeometry, outerRingMaterial)
+    this.outerRing = new THREE.Mesh(OUTER_RING_GEOMETRY, outerRingMaterial)
     this.outerRing.rotation.x = Math.PI / 2
 
     // Add rings to the main mesh as children
@@ -83,14 +97,14 @@ export class BlackHole extends Entity {
 
   public update(deltaTime: number, ...args: any[]) {
     this.lifetime += deltaTime
+    this.animTime += deltaTime
 
     // Rotate rings in opposite directions
     this.innerRing.rotation.z += this.rotationSpeed * deltaTime
     this.outerRing.rotation.z -= this.rotationSpeed * 0.7 * deltaTime
 
     // Pulsing effect
-    const time = performance.now() / 1000
-    const pulse = Math.sin(time * this.pulseSpeed) * 0.5 + 0.5
+    const pulse = Math.sin(this.animTime * this.pulseSpeed) * 0.5 + 0.5
 
     // Pulse emissive intensity
     this.material.emissiveIntensity = 0.6 + pulse * 0.4

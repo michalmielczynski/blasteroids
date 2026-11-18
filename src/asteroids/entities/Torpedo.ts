@@ -3,16 +3,31 @@ import { Entity, type EntityType } from './Entity'
 
 export type TorpedoType = 'deadly' | 'fireFreeze' | 'thrustFreeze'
 
+// A torpedo's dimensions are constants (activate() always sets radius 0.175
+// before createMesh() runs), so both geometries are identical for every
+// instance. They used to be built inside createMesh(): a barrage of N torpedoes
+// created - and GPU-uploaded - 2N geometries in a single frame. Created once
+// here, at module load, instead. The geometries are never per-instance, so no
+// Torpedo.dispose() path may dispose them.
+const TORPEDO_RADIUS = 0.175
+const TORPEDO_SPHERE_GEOMETRY = new THREE.SphereGeometry(TORPEDO_RADIUS * 0.6, 12, 12)
+const TORPEDO_RING_GEOMETRY = new THREE.TorusGeometry(TORPEDO_RADIUS * 1.8, TORPEDO_RADIUS * 0.25, 8, 24)
+
 export class Torpedo extends Entity {
   private speed: number = 4 // Base speed (type 1)
   private age: number = 0
   private maxAge: number = 8.0 // Long lifetime
+  // The two materials deliberately stay per-instance: the core pulses its own
+  // emissiveIntensity from this.age and flashes red when hit, and the ring
+  // pulses its own opacity. Sharing them would sync every torpedo on screen to
+  // one phase (and make one hit flash all of them).
   private material!: THREE.MeshStandardMaterial
   private ringMaterial!: THREE.MeshBasicMaterial
   private ring!: THREE.Mesh // The rotating ring
   private health: number = 3 // Takes 3 bullets to destroy
   private maxHealth: number = 3
   private type!: TorpedoType // Torpedo type determines behavior
+  private flashAge: number = 0 // Remaining hit-flash time (frame-driven, no setTimeout)
 
   constructor() {
     super()
@@ -22,10 +37,11 @@ export class Torpedo extends Entity {
     this.position.copy(position)
     this.type = type
     this.age = 0
+    this.flashAge = 0
     this.health = 3
 
-    // Torpedo size - smaller
-    this.radius = 0.175
+    // Torpedo size - smaller (fixed; the shared geometries are sized from it)
+    this.radius = TORPEDO_RADIUS
 
     // Set speed based on type
     if (type === 'fireFreeze' || type === 'thrustFreeze') {
@@ -34,13 +50,15 @@ export class Torpedo extends Entity {
       this.speed = 4
     }
 
-    const direction = new THREE.Vector3()
-      .subVectors(targetPosition, position)
-      .normalize()
+    // Aim at target (scalar math — no throwaway Vector3 per spawn)
+    const dirX = targetPosition.x - position.x
+    const dirY = targetPosition.y - position.y
+    const dirLen = Math.sqrt(dirX * dirX + dirY * dirY)
+    const invLen = dirLen > 1e-6 ? 1 / dirLen : 0
 
-    this.velocity.x = direction.x * this.speed
-    this.velocity.y = direction.y * this.speed
-    this.rotation = Math.atan2(direction.x, direction.y)
+    this.velocity.x = dirX * invLen * this.speed
+    this.velocity.y = dirY * invLen * this.speed
+    this.rotation = Math.atan2(dirX * invLen, dirY * invLen)
 
     if (!this.mesh) {
       this.createMesh(color)
@@ -102,10 +120,7 @@ export class Torpedo extends Entity {
       roughness: 0.3
     })
 
-    const sphere = new THREE.Mesh(
-      new THREE.SphereGeometry(this.radius * 0.6, 12, 12),
-      this.material
-    )
+    const sphere = new THREE.Mesh(TORPEDO_SPHERE_GEOMETRY, this.material)
     group.add(sphere)
 
     const ringColor = this.lightenColor(color, 0.3)
@@ -116,13 +131,7 @@ export class Torpedo extends Entity {
       side: THREE.DoubleSide
     })
 
-    const torusGeo = new THREE.TorusGeometry(
-      this.radius * 1.8,
-      this.radius * 0.25,
-      8,
-      24
-    )
-    this.ring = new THREE.Mesh(torusGeo, this.ringMaterial)
+    this.ring = new THREE.Mesh(TORPEDO_RING_GEOMETRY, this.ringMaterial)
     group.add(this.ring)
 
     this.mesh = group
@@ -155,8 +164,21 @@ export class Torpedo extends Entity {
     // Pulsing warning effect
     const pulse = Math.sin(this.age * 10) * 0.5 + 0.5
 
-    // Pulse the core sphere emissive
-    this.material.emissiveIntensity = 0.6 + pulse * 0.4 // 0.6-1.0
+    // Hit flash takes priority for ~100ms (replaces the old setTimeout closure,
+    // which also fought the per-frame pulse write below)
+    const flashing = this.flashAge > 0
+    if (flashing) {
+      this.flashAge -= deltaTime
+      this.material.emissive.setHex(0xff0000)
+      this.material.emissiveIntensity = 1.5
+      if (this.flashAge <= 0) {
+        this.flashAge = 0
+        this.material.emissive.setHex(this.getInnerSphereColor())
+      }
+    } else {
+      // Pulse the core sphere emissive
+      this.material.emissiveIntensity = 0.6 + pulse * 0.4 // 0.6-1.0
+    }
 
     // Pulse the ring opacity
     this.ringMaterial.opacity = 0.7 + pulse * 0.3 // 0.7-1.0
@@ -182,15 +204,9 @@ export class Torpedo extends Entity {
   public takeDamage(amount: number): boolean {
     this.health -= amount
 
-    // Flash red when hit
-    const originalColor = this.material.emissive.getHex()
-    const originalIntensity = this.material.emissiveIntensity
-    this.material.emissive.setHex(0xff0000)
-    this.material.emissiveIntensity = 1.5
-    setTimeout(() => {
-      this.material.emissive.setHex(originalColor)
-      this.material.emissiveIntensity = originalIntensity
-    }, 100)
+    // Flash red when hit (frame timer; the old setTimeout leaked a closure and
+    // its restore raced the per-frame emissive pulse)
+    this.flashAge = 0.1
 
     // If down to 1 health, lose the ring (visual damage indicator)
     if (this.health === 1) {

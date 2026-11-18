@@ -1,3 +1,33 @@
+/**
+ * Minimal input surface the ship (and bench autopilot) needs.
+ * Extracted so non-physical input sources can drive the ship without
+ * requiring a full Input instance (which has private state).
+ */
+export interface ShipInput {
+  isPressed(key: string): boolean
+  wasJustPressed(key: string): boolean
+}
+
+/**
+ * True when a global keyboard shortcut must NOT fire, because the key press
+ * belongs to the Hall of Fame pilot-name field. Two cases:
+ *  - the event comes from a focused text field (typing "PILOT" must not mean
+ *    pause (P), fullscreen (F), fire (Space) or the preventDefault() that
+ *    swallows Space / E / R / Z / X so they never reach the input),
+ *  - the name-entry overlay is open at all, so a stray click that moves focus
+ *    out of the field cannot resurrect the shortcuts mid-entry.
+ */
+export function isTextEntryActive(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null
+  const tag = el?.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) {
+    return true
+  }
+
+  const overlay = document.getElementById('highscore-name-overlay')
+  return overlay !== null && overlay.style.display !== 'none'
+}
+
 export class Input {
   private keys: { [key: string]: boolean } = {}
   private justPressed: { [key: string]: boolean } = {} // Track keys just pressed this frame
@@ -14,6 +44,9 @@ export class Input {
   }
 
   private handleKeyDown(event: KeyboardEvent) {
+    // Keys typed into the pilot-name field are text, not game input.
+    if (isTextEntryActive(event.target)) return
+
     // Prevent default browser behavior for game keys
     if (this.isGameKey(event.code)) {
       event.preventDefault()
@@ -31,6 +64,8 @@ export class Input {
   }
 
   private handleKeyUp(event: KeyboardEvent) {
+    if (isTextEntryActive(event.target)) return
+
     // Prevent default browser behavior for game keys
     if (this.isGameKey(event.code)) {
       event.preventDefault()

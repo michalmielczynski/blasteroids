@@ -2,10 +2,16 @@ import * as THREE from 'three'
 import { Entity } from '../entities/Entity'
 
 export class Physics {
+  // Reusable position/velocity buffers: getPosition()/getVelocity() clone a
+  // Vector3, and these methods run once per entity per frame (bullets alone can
+  // be 1200+), so those clones were pure per-frame garbage.
+  private readonly tempPosition = new THREE.Vector3()
+  private readonly tempVelocity = new THREE.Vector3()
+
   public updatePosition(entity: Entity, deltaTime: number) {
-    const position = entity.getPosition()
-    const velocity = entity.getVelocity()
-    
+    const position = entity.getPositionOut(this.tempPosition)
+    const velocity = entity.getVelocityOut(this.tempVelocity)
+
     position.x += velocity.x * deltaTime
     position.y += velocity.y * deltaTime
     
@@ -16,7 +22,7 @@ export class Physics {
   private tempVector = new THREE.Vector3()
 
   public applyMomentum(entity: Entity, acceleration: THREE.Vector3, deltaTime: number) {
-    const velocity = entity.getVelocity()
+    const velocity = entity.getVelocityOut(this.tempVelocity)
     // Reuse temp vector instead of clone()
     this.tempVector.copy(acceleration).multiplyScalar(deltaTime)
     velocity.add(this.tempVector)
@@ -24,7 +30,8 @@ export class Physics {
   }
 
   public wrapScreen(entity: Entity, screenWidth: number, screenHeight: number) {
-    const position = entity.getPosition()
+    // Copy into the shared temp instead of cloning (hot: every entity, every frame)
+    const position = entity.getPositionOut(this.tempPosition)
     let wrapped = false
 
     // Add margin to prevent entities from disappearing at edges
@@ -53,7 +60,7 @@ export class Physics {
   }
 
   public limitVelocity(entity: Entity, maxVelocity: number) {
-    const velocity = entity.getVelocity()
+    const velocity = entity.getVelocityOut(this.tempVelocity)
     // Use squared length to avoid sqrt
     const speedSquared = velocity.lengthSq()
     const maxVelocitySquared = maxVelocity * maxVelocity

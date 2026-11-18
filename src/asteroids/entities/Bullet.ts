@@ -1,6 +1,17 @@
 import * as THREE from 'three'
 import { Entity, type EntityType } from './Entity'
-import { ParticleSystem } from '../systems/ParticleSystem'
+import type { ParticleSystem } from '../systems/ParticleSystem'
+
+// One unit sphere shared by every bullet: each shot only scales its mesh, and
+// the pool can grow to hundreds of instances, so paying the geometry + GPU
+// upload once (instead of once per pooled bullet) is pure win.
+let bulletGeometry: THREE.SphereGeometry | null = null
+function getBulletGeometry(): THREE.SphereGeometry {
+  if (!bulletGeometry) {
+    bulletGeometry = new THREE.SphereGeometry(1, 8, 8)
+  }
+  return bulletGeometry
+}
 
 export class Bullet extends Entity {
   private speed: number = 15
@@ -9,6 +20,15 @@ export class Bullet extends Entity {
   private lastTrailTime: number = 0
   private initialSize: number = 0.3 // Start larger (visible on screen)
   private finalSize: number = 0.1 // End smaller
+  // Audit note (projectile-material pass): a bullet owns exactly ONE
+  // MeshPhongMaterial - the geometry above is shared and there is no texture.
+  // That material is deliberately NOT shared per colour: update() fades
+  // emissiveIntensity AND opacity for each bullet from its own age (1.0 -> 0.2
+  // over maxAge), so a shared material would make every bullet of a colour dim
+  // in lock-step and the visible fade would follow whichever bullet happened to
+  // be drawn last. The cost stays bounded by the pool (50 pre-warmed, grown on
+  // demand = max simultaneously live bullets), and every bullet material has an
+  // identical configuration, so they all share one compiled shader program.
   private material!: THREE.MeshPhongMaterial
   private isLongRange: boolean = false
 
@@ -79,15 +99,14 @@ export class Bullet extends Entity {
   }
 
   public dispose(): void {
-    if (this.mesh && 'geometry' in this.mesh) {
-      const m = this.mesh as THREE.Mesh
-      if (m.geometry) m.geometry.dispose()
-      if (this.material) this.material.dispose()
+    // Geometry is shared by all bullets (see getBulletGeometry) — only the
+    // per-instance material is owned by this entity.
+    if (this.material) {
+      this.material.dispose()
     }
   }
 
   private createMesh(color: number): void {
-    const geometry = new THREE.SphereGeometry(1, 8, 8)
     this.material = new THREE.MeshPhongMaterial({
       color: color,
       emissive: color,
@@ -96,11 +115,13 @@ export class Bullet extends Entity {
       opacity: 1.0
     })
 
-    this.mesh = new THREE.Mesh(geometry, this.material)
+    this.mesh = new THREE.Mesh(getBulletGeometry(), this.material)
     this.mesh.position.copy(this.position)
   }
 
-  public update(deltaTime: number, ...args: any[]) {
+  // Typed second parameter instead of `...args`: the rest-parameter array was
+  // allocated once per bullet per frame (thousands of arrays/second at peak).
+  public update(deltaTime: number, particleSystem?: ParticleSystem) {
     // Update position based on velocity
     this.position.x += this.velocity.x * deltaTime
     this.position.y += this.velocity.y * deltaTime
@@ -122,8 +143,7 @@ export class Bullet extends Entity {
     this.material.opacity = brightness
 
     // Create bullet trail effect periodically (less frequently as bullet ages)
-    if (args[0] instanceof ParticleSystem) {
-      const particleSystem = args[0] as ParticleSystem;
+    if (particleSystem) {
       this.lastTrailTime += deltaTime;
       if (this.lastTrailTime > 0.05) { // Create trail every 50ms
         particleSystem.createBulletTrail(this.position, this.rotation);
@@ -137,6 +157,14 @@ export class Bullet extends Entity {
 
   public getAge(): number {
     return this.age
+  }
+
+  /**
+   * In-place velocity boost (used by the ship when firing). Avoids the
+   * getVelocity().add(...) clone that allocated a Vector3 per bullet fired.
+   */
+  public addVelocity(delta: THREE.Vector3): void {
+    this.velocity.add(delta)
   }
 
   public getMaxAge(): number {

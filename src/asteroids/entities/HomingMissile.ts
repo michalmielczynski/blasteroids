@@ -1,20 +1,36 @@
 import * as THREE from 'three'
 import { Entity, type EntityType } from './Entity'
-import { ParticleSystem } from '../systems/ParticleSystem'
+import type { ParticleSystem, ParticleConfig } from '../systems/ParticleSystem'
 
 export class HomingMissile extends Entity {
   private speed: number = 12 // Slightly slower than bullets for tracking
   private age: number = 0
   private maxAge: number = 4.0 // Long lifetime to reach targets
   private turnSpeed: number = 3.5 // Radians per second
-  private target: THREE.Vector3 | null = null
+  // Target is copied into a reused vector per launch instead of cloning a
+  // fresh Vector3 (and `hasTarget` replaces the null check).
+  private readonly targetPos: THREE.Vector3 = new THREE.Vector3()
+  private hasTarget: boolean = false
   private material!: THREE.MeshPhongMaterial
   private exhaustMaterial!: THREE.MeshBasicMaterial
-  private exhaustLight!: THREE.PointLight
+  private exhaustMesh: THREE.Mesh | null = null
   private lastTrailTime: number = 0
   private trailInterval: number = 0.03 // More frequent trails than bullets
   private hasExploded: boolean = false
   private acceleration: number = 8 // Speed increases over time
+
+  // Reused trail emission state — the particle system copies these scalars
+  // immediately, so no per-particle Vector3/config allocation is needed.
+  private readonly trailPos: THREE.Vector3 = new THREE.Vector3()
+  private readonly trailVel: THREE.Vector3 = new THREE.Vector3()
+  private readonly trailConfig: ParticleConfig = {
+    position: this.trailPos,
+    velocity: this.trailVel,
+    color: 0xff6600,
+    size: 0.1,
+    lifetime: 0.5,
+    fadeOut: true
+  }
 
   constructor() {
     super()
@@ -33,9 +49,10 @@ export class HomingMissile extends Entity {
     this.velocity.y = Math.cos(-rotation) * this.speed
 
     if (target) {
-      this.target = target.clone()
+      this.targetPos.copy(target)
+      this.hasTarget = true
     } else {
-      this.target = null
+      this.hasTarget = false
     }
 
     if (!this.mesh) {
@@ -55,7 +72,7 @@ export class HomingMissile extends Entity {
       this.mesh.visible = false
     }
     this.age = Infinity
-    this.target = null
+    this.hasTarget = false
   }
 
   private createMesh() {
@@ -97,14 +114,17 @@ export class HomingMissile extends Entity {
     exhaust.rotation.z = Math.PI / 2
     exhaust.position.x = -0.325
     group.add(exhaust)
-    group.userData.exhaust = exhaust
+    // Cached field instead of a userData string lookup per frame
+    this.exhaustMesh = exhaust
 
     // Fins - small stabilizers
     const finGeometry = new THREE.BoxGeometry(0.05, 0.2, 0.02)
     const finMaterial = new THREE.MeshPhongMaterial({
       color: 0x666666,
       emissive: 0xff0000,
-      emissiveIntensity: 0.3
+      // 0.3 -> 0.4: the fins sat right behind the removed exhaust light, which used to
+      // add the extra red bounce that this emissive baseline now supplies.
+      emissiveIntensity: 0.4
     })
 
     // Top fin
@@ -119,10 +139,14 @@ export class HomingMissile extends Entity {
     fin2.position.y = -0.1
     group.add(fin2)
 
-    // Exhaust light - dynamic glow
-    this.exhaustLight = new THREE.PointLight(0xff6600, 2, 3)
-    this.exhaustLight.position.x = -0.4
-    group.add(this.exhaustLight)
+    // NOTE: each missile used to add its own PointLight (0xff6600, intensity ~2,
+    // range 3) at the exhaust. Missiles launch in barrages of eight and the pool can
+    // grow, so every barrage changed Three.js's light-count signature and forced a
+    // program-cache invalidation + recompile of every material on screen. The exhaust
+    // is emissive-only now (unlit MeshBasicMaterial flame + brighter body emissive in
+    // update()), so the light count is constant for the whole session.
+    // Lost on purpose: the missile no longer casts an orange glow on nearby rocks/ships.
+    // DO NOT re-add a light here without also making the light count constant.
 
     this.mesh = group
     this.mesh.position.copy(this.position)
@@ -130,10 +154,11 @@ export class HomingMissile extends Entity {
   }
 
   public setTarget(target: THREE.Vector3) {
-    this.target = target.clone()
+    this.targetPos.copy(target)
+    this.hasTarget = true
   }
 
-  public update(deltaTime: number, ...args: any[]) {
+  public update(deltaTime: number, particleSystem?: ParticleSystem) {
     // Update age
     this.age += deltaTime
 
@@ -142,10 +167,10 @@ export class HomingMissile extends Entity {
     this.speed = Math.min(this.speed, 25) // Cap max speed
 
     // Homing behavior - track target if available
-    if (this.target) {
+    if (this.hasTarget) {
       // Calculate direction to target
-      const dx = this.target.x - this.position.x
-      const dy = this.target.y - this.position.y
+      const dx = this.targetPos.x - this.position.x
+      const dy = this.targetPos.y - this.position.y
       const targetAngle = Math.atan2(-dx, dy)
 
       // Calculate angle difference
@@ -176,60 +201,51 @@ export class HomingMissile extends Entity {
     this.mesh.position.copy(this.position)
     this.mesh.rotation.z = this.rotation
 
-    // Animate exhaust flame
-    const exhaust = this.mesh.userData.exhaust
+    // Animate exhaust flame (age-driven: no performance.now() clock read per
+    // missile per frame; the flicker phase only needs to advance with time)
+    const exhaust = this.exhaustMesh
     if (exhaust) {
-      const time = performance.now() / 1000
+      const time = this.age
       const flicker = Math.sin(time * 30) * 0.2 + 0.8
       const scaleX = 0.8 + Math.sin(time * 25) * 0.3
       exhaust.scale.set(flicker, scaleX, flicker)
-      this.exhaustMaterial.opacity = flicker * 0.8
-    }
-
-    // Pulsing exhaust light
-    if (this.exhaustLight) {
-      const time = performance.now() / 1000
-      const pulse = Math.sin(time * 20) * 0.5 + 1.5
-      this.exhaustLight.intensity = pulse
+      // Slightly brighter than before: the removed exhaust PointLight used to add to
+      // the flame's perceived brightness, so the unlit cone carries that now.
+      this.exhaustMaterial.opacity = flicker * 0.9
     }
 
     // Pulsing body glow (increases as missile accelerates)
+    // Raised baseline replaces the removed exhaust PointLight, which used to bounce
+    // orange light onto the body and fins from behind.
     const speedRatio = Math.min(this.speed / 25, 1.0)
-    this.material.emissiveIntensity = 0.3 + speedRatio * 0.7
+    this.material.emissiveIntensity = 0.4 + speedRatio * 0.7
 
     // Create smoke/fire trail
-    if (args[0] instanceof ParticleSystem) {
-      const particleSystem = args[0] as ParticleSystem
+    if (particleSystem) {
       this.lastTrailTime += deltaTime
 
       if (this.lastTrailTime > this.trailInterval) {
-        // Calculate exhaust position (back of missile)
-        const exhaustOffset = new THREE.Vector3(
-          Math.sin(-this.rotation) * -0.4,
-          Math.cos(-this.rotation) * -0.4,
-          0
-        )
-        const exhaustPos = this.position.clone().add(exhaustOffset)
+        // Exhaust position (back of missile) — scalars, no Vector3 temporaries
+        const backX = this.position.x + Math.sin(-this.rotation) * -0.4
+        const backY = this.position.y + Math.cos(-this.rotation) * -0.4
+        const cfg = this.trailConfig
 
         // Create multiple trail particles for thick smoke trail
         for (let i = 0; i < 3; i++) {
-          const offset = new THREE.Vector3(
-            (Math.random() - 0.5) * 0.1,
-            (Math.random() - 0.5) * 0.1,
+          cfg.position.set(
+            backX + (Math.random() - 0.5) * 0.1,
+            backY + (Math.random() - 0.5) * 0.1,
+            this.position.z
+          )
+          cfg.velocity.set(
+            (Math.random() - 0.5) * 2,
+            (Math.random() - 0.5) * 2,
             0
           )
-          particleSystem.createParticle({
-            position: exhaustPos.clone().add(offset),
-            velocity: new THREE.Vector3(
-              (Math.random() - 0.5) * 2,
-              (Math.random() - 0.5) * 2,
-              0
-            ),
-            color: i === 0 ? 0xff6600 : (i === 1 ? 0xff9900 : 0x666666),
-            size: 0.08 + Math.random() * 0.08,
-            lifetime: 0.4 + Math.random() * 0.3,
-            fadeOut: true
-          })
+          cfg.color = i === 0 ? 0xff6600 : (i === 1 ? 0xff9900 : 0x666666)
+          cfg.size = 0.08 + Math.random() * 0.08
+          cfg.lifetime = 0.4 + Math.random() * 0.3
+          particleSystem.createParticle(cfg)
         }
 
         this.lastTrailTime = 0

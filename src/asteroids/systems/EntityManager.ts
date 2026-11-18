@@ -59,9 +59,6 @@ export class EntityManager {
 
   reset() {
     this.asteroids.length = 0;
-    this.bullets.length = 0;
-    this.alienBullets.length = 0;
-    this.torpedos.length = 0;
     this.aliens.length = 0;
     this.alienFlocks.length = 0;
     if (this.boss) {
@@ -70,12 +67,13 @@ export class EntityManager {
       this.boss = null;
     }
     this.powerUps.length = 0;
-    this.bombs.length = 0;
     this.buildups.length = 0;
-    this.homingMissiles.length = 0;
-    this.blackholes.length = 0;
 
-    // Release pooled objects back to their pools
+    // Release pooled objects back to their pools. NOTE: the pooled arrays must
+    // NOT be cleared before these loops — the old code emptied bullets/
+    // torpedoes/bombs/missiles/blackholes/alienBullets at the top of reset(),
+    // so every loop below iterated an empty array: pooled entities were never
+    // returned (pool slowly drained, meshes stayed visible after a restart).
     for (const bullet of this.bullets) {
       this.game.bulletPool.release(bullet);
     }
@@ -696,51 +694,6 @@ export class EntityManager {
     this.game.visualEffects.createFlashLight(shipPos.clone(), 0x00ffff, 100, 0.3);
   }
 
-  explodeBomb(bomb: Bomb): void {
-    const bombPos = bomb.getPosition();
-
-    // Create explosion effect
-    this.game.particleSystem.createExplosion(bombPos, 50, 0xff6600);
-    this.game.soundManager.playExplosion();
-
-    // Camera shake
-    this.game.cameraController.addShake('explosion', 2.0);
-
-    // Flash light effect
-    this.game.visualEffects.createFlashLight(bombPos.clone(), 1.5, 0xff4400);
-
-    // Check for collisions with asteroids
-    const blastRadius = 150;
-    for (let i = this.asteroids.length - 1; i >= 0; i--) {
-      const asteroid = this.asteroids[i];
-      if (!asteroid) continue;
-      const distance = bombPos.distanceTo(asteroid.getPosition());
-      if (distance < blastRadius) {
-        this.splitAsteroid(asteroid);
-      }
-    }
-
-    // Check for collisions with aliens
-    for (let i = this.aliens.length - 1; i >= 0; i--) {
-      const alien = this.aliens[i];
-      if (!alien) continue;
-      const distance = bombPos.distanceTo(alien.getPosition());
-      if (distance < blastRadius) {
-        // Remove alien
-        this.game.scene.remove(alien.getMesh());
-        this.aliens.splice(i, 1);
-
-        // Add score
-        this.game.score += 50;
-      }
-    }
-
-    // Remove the bomb and return to pool
-    this.game.scene.remove(bomb.getMesh());
-    this.bombs.splice(this.bombs.indexOf(bomb), 1);
-    this.game.bombPool.release(bomb);
-  }
-
   calculateFormationOffset(index: number, total: number, formation: string, side: number): THREE.Vector3 {
     const radius = formation === 'v-formation' ? 25 : 40;
     let angle: number;
@@ -828,53 +781,6 @@ export class EntityManager {
       this.game.scene.remove(this.buildups[i].getMesh());
     }
     this.buildups = [];
-  }
-
-  splitAsteroid(asteroid: Asteroid): void {
-    const position = asteroid.getPosition();
-    const size = asteroid.getSize();
-    let nextSize: AsteroidSize | null = null;
-    let splitCount = 2;
-
-    switch (size) {
-      case 'xlarge':
-        nextSize = 'large';
-        splitCount = 3;
-        break;
-      case 'large':
-        nextSize = 'medium';
-        splitCount = 2;
-        break;
-      case 'medium':
-        nextSize = 'small';
-        splitCount = 2;
-        break;
-      case 'small':
-        nextSize = 'tiny';
-        splitCount = 2;
-        break;
-      case 'tiny':
-        nextSize = null;
-        break;
-    }
-
-    if (nextSize) {
-      for (let i = 0; i < splitCount; i++) {
-        const spreadAngle = Math.random() * Math.PI * 2;
-        const spreadDistance = 1.0 + Math.random() * 1.5;
-        const childPosition = new THREE.Vector3(
-          position.x + Math.cos(spreadAngle) * spreadDistance,
-          position.y + Math.sin(spreadAngle) * spreadDistance,
-          0
-        );
-
-        const newAsteroid = new Asteroid(nextSize!, childPosition, this.game.wave, false);
-        newAsteroid.triggerSplitAnimation();
-
-        this.asteroids.push(newAsteroid);
-        this.game.scene.add(newAsteroid.getMesh());
-      }
-    }
   }
 
   mergeAsteroid(asteroid: Asteroid, asteroidIndex: number, blackholePos: THREE.Vector3): void {

@@ -224,6 +224,15 @@ button:focus-visible {
   animation: titlePulse 2s ease-in-out infinite;
 }
 
+.welcome-pilot {
+  font-size: 1.4em;
+  color: #ffd700;
+  text-shadow: 0 0 10px rgba(255, 215, 0, 0.6);
+  margin-bottom: 0.8em;
+  letter-spacing: 0.15em;
+  min-height: 1.4em;
+}
+
 .welcome-subtitle {
   font-size: 2em;
   color: #88ccff;
@@ -267,6 +276,10 @@ button:focus-visible {
     font-size: 3em; /* Reduced from 6em */
     margin-bottom: 0.3em;
     letter-spacing: 0.05em;
+  }
+
+  .welcome-pilot {
+    font-size: 1em;
   }
 
   .welcome-subtitle {

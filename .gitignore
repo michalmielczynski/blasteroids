@@ -22,3 +22,9 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Local caches and generated artifacts
+.npm-cache/
+.playwright-mcp/
+bench/results/
+bench/v8-u-data/

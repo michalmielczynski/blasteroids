@@ -2,10 +2,24 @@ import { Entity } from '../entities/Entity'
 import * as THREE from 'three'
 
 export class Collision {
+  // Reused temps: checkCollision is the hottest function in the game
+  // (one call per candidate pair per frame); getPosition() clones would
+  // allocate two Vector3s per call
+  private readonly tmpPosA = new THREE.Vector3()
+  private readonly tmpPosB = new THREE.Vector3()
+  // Reused response buffers: handleElasticCollision used to allocate up to 10
+  // Vector3s per colliding pair (position clones + separated positions + new
+  // velocities) — asteroid-rich waves call it dozens of times per frame.
+  private readonly tmpNewVelA = new THREE.Vector3()
+  private readonly tmpNewVelB = new THREE.Vector3()
+  // getVelocity() clones a Vector3 per call; this runs per colliding pair.
+  private readonly tmpVelA = new THREE.Vector3()
+  private readonly tmpVelB = new THREE.Vector3()
+
   // Optimized: use squared distance to avoid expensive sqrt
   public checkCollision(a: Entity, b: Entity): boolean {
-    const posA = a.getPosition()
-    const posB = b.getPosition()
+    const posA = a.getPositionOut(this.tmpPosA)
+    const posB = b.getPositionOut(this.tmpPosB)
     const radiusA = a.getRadius()
     const radiusB = b.getRadius()
 
@@ -35,8 +49,8 @@ export class Collision {
    * - Creates satisfying "billiard ball" physics
    */
   public handleElasticCollision(a: Entity, b: Entity, restitution: number = 0.7): void {
-    const posA = a.getPosition()
-    const posB = b.getPosition()
+    const posA = a.getPositionOut(this.tmpPosA)
+    const posB = b.getPositionOut(this.tmpPosB)
 
     // Calculate collision normal (direction from A to B)
     const dx = posB.x - posA.x
@@ -50,101 +64,56 @@ export class Collision {
     const normalX = dx / distance
     const normalY = dy / distance
 
+    // Masses (∝ volume) computed once instead of up to four Math.pow calls
+    const radiusA = a.getRadius()
+    const radiusB = b.getRadius()
+    const massA = radiusA * radiusA * radiusA
+    const massB = radiusB * radiusB * radiusB
+
     // Separate overlapping objects (push them apart)
-    const radiusSum = a.getRadius() + b.getRadius()
+    const radiusSum = radiusA + radiusB
     const overlap = radiusSum - distance
 
     if (overlap > 0) {
-      // Check if either entity is a PowerUp - they should separate but not transfer momentum
-      const aIsPowerUp = a.constructor.name === 'PowerUp'
-      const bIsPowerUp = b.constructor.name === 'PowerUp'
+      // Mass based on volume (radius^3) - asteroids are much heavier than powerups
+      const totalMass = massA + massB
 
-      if (aIsPowerUp || bIsPowerUp) {
-        // PowerUp collision: separate but don't apply elastic physics
-        // PowerUps should move away from asteroids but maintain their gentle drifting behavior
-        
-        // Mass based on volume (radius^3) - asteroids are much heavier than powerups
-        const massA = Math.pow(a.getRadius(), 3)
-        const massB = Math.pow(b.getRadius(), 3)
-        const totalMass = massA + massB
+      // Push objects apart proportional to their mass (lighter object moves more)
+      const separationA = (overlap * massB / totalMass) * 0.5
+      const separationB = (overlap * massA / totalMass) * 0.5
 
-        // Push objects apart proportional to their mass (lighter object moves more)
-        const separationA = (overlap * massB / totalMass) * 0.5
-        const separationB = (overlap * massA / totalMass) * 0.5
+      posA.x -= normalX * separationA
+      posA.y -= normalY * separationA
+      a.setPosition(posA)
 
-        const currentPosA = a.getPosition()
-        const currentPosB = b.getPosition()
+      posB.x += normalX * separationB
+      posB.y += normalY * separationB
+      b.setPosition(posB)
 
-        a.setPosition(new THREE.Vector3(
-          currentPosA.x - normalX * separationA,
-          currentPosA.y - normalY * separationA,
-          currentPosA.z
-        ))
-
-        b.setPosition(new THREE.Vector3(
-          currentPosB.x + normalX * separationB,
-          currentPosB.y + normalY * separationB,
-          currentPosB.z
-        ))
-
-        // For powerups, apply a small separation impulse to their magnetic velocity
-        // This creates a gentle push away effect without the harsh momentum transfer
-        const powerUp = aIsPowerUp ? a : b
-        const other = aIsPowerUp ? b : a
-        
-        if (powerUp.constructor.name === 'PowerUp') {
-          // PowerUp gets gentle separation - the position separation above is sufficient
-          // The magnetic velocity will naturally handle the gentle drifting behavior
-          // No additional force needed - the position separation creates the desired effect
-        }
-        
-        return // Exit early - don't apply elastic physics to powerups
-      } else {
-        // Regular elastic collision for non-powerup entities (asteroids, etc.)
-        // Mass based on volume (radius^3) - larger rocks are much heavier
-        const massA = Math.pow(a.getRadius(), 3)
-        const massB = Math.pow(b.getRadius(), 3)
-        const totalMass = massA + massB
-
-        // Push objects apart proportional to their mass (lighter object moves more)
-        const separationA = (overlap * massB / totalMass) * 0.5
-        const separationB = (overlap * massA / totalMass) * 0.5
-
-        const currentPosA = a.getPosition()
-        const currentPosB = b.getPosition()
-
-        a.setPosition(new THREE.Vector3(
-          currentPosA.x - normalX * separationA,
-          currentPosA.y - normalY * separationA,
-          currentPosA.z
-        ))
-
-        b.setPosition(new THREE.Vector3(
-          currentPosB.x + normalX * separationB,
-          currentPosB.y + normalY * separationB,
-          currentPosB.z
-        ))
-      }
+      // PowerUps separate but do not exchange momentum — keep their gentle drift.
+      if (a.getType() === 'powerUp' || b.getType() === 'powerUp') return
     }
 
-    // Calculate relative velocity
-    const velA = a.getVelocity()
-    const velB = b.getVelocity()
+    // Calculate relative velocity (zero-allocation accessors — per colliding pair)
+    const velA = a.getVelocityOut(this.tmpVelA)
+    const velB = b.getVelocityOut(this.tmpVelB)
     const relativeVelX = velA.x - velB.x
     const relativeVelY = velA.y - velB.y
 
-    // Velocity along collision normal (perpendicular to surface)
+    // Velocity along collision normal (perpendicular to surface).
+    // `relativeVel` is (velA - velB) and the normal points from A to B, so a
+    // POSITIVE value means the two bodies are closing in on each other.
     const velAlongNormal = relativeVelX * normalX + relativeVelY * normalY
 
-    // Objects already separating? Don't apply impulse
-    if (velAlongNormal > 0) return
+    // Already separating? Then there is nothing to bounce.
+    if (velAlongNormal < 0) return
 
     // Calculate impulse scalar (momentum transfer)
-    const massA = Math.pow(a.getRadius(), 3)
-    const massB = Math.pow(b.getRadius(), 3)
-
-    // Elastic collision formula with restitution
-    const impulseScalar = (-(1 + restitution) * velAlongNormal) / (1 / massA + 1 / massB)
+    // (masses already computed above)
+    // NOTE: with rel = velA - velB and n = A→B, the standard impulse becomes
+    // +((1+e) * rel·n) / (1/mA + 1/mB). This used to be negated, which sent the
+    // impulse to separating pairs and made collisions create energy.
+    const impulseScalar = ((1 + restitution) * velAlongNormal) / (1 / massA + 1 / massB)
 
     // Apply normal impulse (perpendicular bounce)
     const impulseX = impulseScalar * normalX
@@ -163,13 +132,14 @@ export class Collision {
 
     // Update velocities (lighter objects get bigger velocity change)
     // Apply both normal impulse (bounce) and friction (slide)
-    const newVelA = new THREE.Vector3(
+    // (reused buffers — this method runs for every colliding pair in a wave)
+    const newVelA = this.tmpNewVelA.set(
       velA.x - impulseX / massA - frictionX / massA,
       velA.y - impulseY / massA - frictionY / massA,
       0
     )
 
-    const newVelB = new THREE.Vector3(
+    const newVelB = this.tmpNewVelB.set(
       velB.x + impulseX / massB + frictionX / massB,
       velB.y + impulseY / massB + frictionY / massB,
       0
@@ -177,17 +147,18 @@ export class Collision {
 
     // Cap maximum velocity after collision to prevent runaway speeds
     const maxSpeed = 8.0 // Reduced max speed - heavy rocks move slowly
-    const speedA = Math.sqrt(newVelA.x * newVelA.x + newVelA.y * newVelA.y)
-    const speedB = Math.sqrt(newVelB.x * newVelB.x + newVelB.y * newVelB.y)
+    const maxSpeedSquared = maxSpeed * maxSpeed
+    const speedASquared = newVelA.x * newVelA.x + newVelA.y * newVelA.y
+    const speedBSquared = newVelB.x * newVelB.x + newVelB.y * newVelB.y
 
-    if (speedA > maxSpeed) {
-      const scale = maxSpeed / speedA
+    if (speedASquared > maxSpeedSquared) {
+      const scale = maxSpeed / Math.sqrt(speedASquared)
       newVelA.x *= scale
       newVelA.y *= scale
     }
 
-    if (speedB > maxSpeed) {
-      const scale = maxSpeed / speedB
+    if (speedBSquared > maxSpeedSquared) {
+      const scale = maxSpeed / Math.sqrt(speedBSquared)
       newVelB.x *= scale
       newVelB.y *= scale
     }

@@ -1,5 +1,13 @@
 export class PauseMenu {
+  // Built once on the first pause, then only toggled. Rebuilding ~15 styled
+  // nodes (and re-binding 3 buttons) on every pause forced a style recalc +
+  // layout of a full-screen blurred overlay each time the player paused.
   private overlay: HTMLDivElement | null = null
+  private titleElement: HTMLDivElement | null = null
+  private buttons: HTMLButtonElement[] = []
+  private hideTimer: ReturnType<typeof setTimeout> | undefined
+  private fadeInFrame: number | undefined
+  private isShown = false
   private resumeCallback?: () => void
   private restartCallback?: () => void
   private quitCallback?: () => void
@@ -11,11 +19,87 @@ export class PauseMenu {
   private labelQuit = 'QUIT TO MENU'
 
   show(): void {
-    if (this.overlay) {
-      this.overlay.style.display = 'flex'
+    // Cancel a pending fade-out removal: re-pausing within 200ms used to let
+    // the old hide timer delete the freshly shown overlay (paused, no menu).
+    this.cancelHideTimer()
+    this.isShown = true
+
+    const existing = this.overlay
+    if (existing && existing.style.display !== 'none') {
+      // Re-paused during the 200ms fade-out: snap back to opaque instead of
+      // replaying the fade from a half-transparent overlay.
+      this.cancelFadeIn()
+      existing.style.opacity = '1'
       return
     }
 
+    const overlay = existing ?? this.buildOverlay()
+    overlay.style.display = 'flex'
+    overlay.style.opacity = '0'
+    // Commit the transparent start state (style recalc only — cheaper than an
+    // offsetWidth layout flush), otherwise a display:none -> flex element has
+    // no previous style change to transition from and the fade is skipped.
+    void getComputedStyle(overlay).opacity
+
+    this.cancelFadeIn()
+    this.fadeInFrame = requestAnimationFrame(() => {
+      this.fadeInFrame = undefined
+      if (this.isShown) overlay.style.opacity = '1'
+    })
+  }
+
+  hide(): void {
+    if (!this.isShown) return
+    this.isShown = false
+    this.cancelFadeIn()
+    const overlay = this.overlay
+    if (!overlay) return
+
+    overlay.style.opacity = '0'
+    this.cancelHideTimer()
+    this.hideTimer = setTimeout(() => {
+      this.hideTimer = undefined
+      // Hide instead of remove: the node (and its button listeners) is reused
+      // by the next pause.
+      overlay.style.display = 'none'
+    }, 200)
+  }
+
+  setLabels(title: string, resume: string, restart: string, quit: string): void {
+    // Store first: Game.ts calls setLabels() *before* show(), and the overlay
+    // does not exist yet on the first pause, so labels were silently dropped.
+    this.labelTitle = title
+    this.labelResume = resume
+    this.labelRestart = restart
+    this.labelQuit = quit
+    if (!this.overlay) return
+    if (this.titleElement) this.titleElement.textContent = title
+    if (this.buttons[0]) this.buttons[0].textContent = resume
+    if (this.buttons[1]) this.buttons[1].textContent = restart
+    if (this.buttons[2]) this.buttons[2].textContent = quit
+  }
+
+  setCallbacks(resume: () => void, restart: () => void, quit: () => void): void {
+    this.resumeCallback = resume
+    this.restartCallback = restart
+    this.quitCallback = quit
+  }
+
+  private cancelHideTimer(): void {
+    if (this.hideTimer !== undefined) {
+      clearTimeout(this.hideTimer)
+      this.hideTimer = undefined
+    }
+  }
+
+  private cancelFadeIn(): void {
+    if (this.fadeInFrame !== undefined) {
+      cancelAnimationFrame(this.fadeInFrame)
+      this.fadeInFrame = undefined
+    }
+  }
+
+  private buildOverlay(): HTMLDivElement {
     // Create overlay container
     const overlay = document.createElement('div')
     overlay.style.position = 'fixed'
@@ -100,7 +184,8 @@ export class PauseMenu {
     buttonsContainer.appendChild(restartBtn)
     buttonsContainer.appendChild(quitBtn)
 
-    // Attach click handlers immediately using stored callbacks
+    // Bound once; the handlers read the stored callbacks at click time so
+    // setCallbacks() can change them without re-binding.
     resumeBtn.addEventListener('click', () => this.resumeCallback?.())
     restartBtn.addEventListener('click', () => this.restartCallback?.())
     quitBtn.addEventListener('click', () => this.quitCallback?.())
@@ -111,40 +196,8 @@ export class PauseMenu {
     document.getElementById('app')?.appendChild(overlay)
 
     this.overlay = overlay
-
-    // Fade in after append
-    requestAnimationFrame(() => {
-      overlay.style.opacity = '1'
-    })
-  }
-
-  hide(): void {
-    if (this.overlay) {
-      this.overlay.style.opacity = '0'
-      setTimeout(() => {
-        if (this.overlay) {
-          this.overlay.remove()
-          this.overlay = null
-        }
-      }, 200)
-    }
-  }
-
-  setLabels(title: string, resume: string, restart: string, quit: string): void {
-    if (!this.overlay) return
-    const titleEl = this.overlay.querySelector('.pause-title') as HTMLElement | null
-    if (titleEl) {
-      titleEl.textContent = title
-    }
-    const buttonsContainer = this.overlay.querySelectorAll('button')
-    if (buttonsContainer[0]) buttonsContainer[0].textContent = resume
-    if (buttonsContainer[1]) buttonsContainer[1].textContent = restart
-    if (buttonsContainer[2]) buttonsContainer[2].textContent = quit
-  }
-
-  setCallbacks(resume: () => void, restart: () => void, quit: () => void): void {
-    this.resumeCallback = resume
-    this.restartCallback = restart
-    this.quitCallback = quit
+    this.titleElement = title
+    this.buttons = [resumeBtn, restartBtn, quitBtn]
+    return overlay
   }
 }

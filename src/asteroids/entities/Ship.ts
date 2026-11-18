@@ -1,11 +1,31 @@
 import * as THREE from 'three'
 import { Entity, type EntityType } from './Entity'
 import { Bullet } from './Bullet'
-import { Input } from '../systems/Input'
+import type { ShipInput } from '../systems/Input'
 import { ParticleSystem } from '../systems/ParticleSystem'
 import { SoundManager } from '../systems/SoundManager'
 import { RotatingWeaponSystem } from './RotatingWeapon'
 import type { ObjectPool } from '../systems/ObjectPool'
+import { strengthFromShieldHits } from '../systems/ForceField'
+
+// Spin-locator: append a trail entry (beaconed by Game). No-op outside bench.
+function GameMark(name: string): void {
+  const w = window as unknown as { __DSH_MARK__?: (n: string) => void }
+  if (w.__DSH_MARK__) w.__DSH_MARK__(name)
+}
+
+/** Internal timer bookkeeping for one active power-up. */
+interface ActivePowerUpState {
+  endTime: number
+  level: number
+  hits?: number
+}
+
+/** Reusable presentation view of one active power-up (see fillActivePowerUps). */
+export interface ActivePowerUpView {
+  remaining: number
+  data: { percent: number, hits?: number }
+}
 
 export class Ship extends Entity {
   private baseAcceleration: number = 8.0
@@ -27,6 +47,9 @@ export class Ship extends Entity {
   private hasLongRange: boolean = false
   private hasShield: boolean = false
   private shieldGlowLayers: THREE.Mesh[] = [] // Multiple layers for shield glow
+  // Reusable ring meshes: built once, added/removed per shield grant. Rebuilding
+  // them per pickup leaked their GPU buffers (no dispose on removal).
+  private readonly shieldRingCache: THREE.Mesh[] = []
   private shieldHits: number = 0
   private scene: THREE.Scene | null = null
   private buildupGlowLayers: THREE.Mesh[] = [] // Multiple layers for soft glow effect
@@ -42,8 +65,23 @@ export class Ship extends Entity {
   // Object pool for bullets (set by Game)
   private bulletPool: ObjectPool<Bullet> | null = null
 
+  // Reused spawn position for bullet fire (highest-frequency allocation in this class)
+  private readonly bulletSpawnPos: THREE.Vector3 = new THREE.Vector3()
+
   public setBulletPool(pool: ObjectPool<Bullet>): void {
     this.bulletPool = pool
+  }
+
+  // Acquire a bullet from the pool (falls back to fresh allocation if the
+  // pool has not been wired yet). Removes per-shot SphereGeometry/material
+  // allocation and scene-graph dispose churn.
+  private createBullet(position: THREE.Vector3, rotation: number, color: number, longRangeLevel: number, customSpeed: number | undefined, rangeBuildups: number, firepowerBuildups: number): Bullet {
+    if (this.bulletPool) {
+      return this.bulletPool.acquire(position, rotation, color, longRangeLevel, customSpeed, rangeBuildups, firepowerBuildups)
+    }
+    const bullet = new Bullet()
+    bullet.activate(position, rotation, color, longRangeLevel, customSpeed, rangeBuildups, firepowerBuildups)
+    return bullet
   }
 
   // Freeze mechanics
@@ -53,7 +91,20 @@ export class Ship extends Entity {
   private thrustFreezeEndTime: number = 0
 
   // Active power-ups with end times and levels
-  private activePowerUps: Map<string, { endTime: number, level: number, hits?: number }> = new Map()
+  private activePowerUps: Map<string, ActivePowerUpState> = new Map()
+
+  // Views returned by getActivePowerUps(). The HUD asks for them every frame;
+  // a fresh Map plus one object (and a nested `data` object) per effect used to
+  // be allocated per call. fillActivePowerUps() rewrites these in place.
+  private readonly activePowerUpViews = new Map<string, ActivePowerUpView>()
+  private powerUpViewNow = 0
+  private powerUpViewTarget: Map<string, ActivePowerUpView> | null = null
+
+  // Reused result buffers for shoot()/shootRear(). The caller (Game) consumes
+  // the returned array synchronously, so handing back the same array is safe;
+  // retaining it across calls is not (documented on both methods).
+  private readonly shotBullets: Bullet[] = []
+  private readonly rearShotBullets: Bullet[] = []
 
   // Buildup stats - permanent until death
   private speedBuildups: number = 0
@@ -61,6 +112,10 @@ export class Ship extends Entity {
   private firepowerBuildups: number = 0
   private rearFireBuildups: number = 0
   private shipGlowIntensity: number = 0.0 // Visual feedback for buildups
+  // updateShipGlow() output is a pure function of these two inputs; the normal
+  // update path calls it every frame, so remember the last applied values.
+  private glowBuildupTotal: number = -1
+  private glowPowerUpCount: number = -1
   private lastRearShotTime: number = 0
   private rearFireInterval: number = 0.5 // Constant rear fire every 0.5 seconds
 
@@ -161,25 +216,72 @@ export class Ship extends Entity {
   }
 
   private createShipLight() {
-    // Create dynamic point light that follows the ship
+    // Create dynamic point light that follows the ship.
+    //
+    // LIGHT-COUNT INVARIANT (do not break): this light is created once here and
+    // mounted in the scene exactly once by Game (scene.add(getShipLight())).
+    // Three.js keys every material's shader program on the number of *visible*
+    // lights, so removing it, re-creating it, or toggling `visible` at runtime
+    // recompiles every material on screen (a measured 100-700 ms hitch). Idle is
+    // intensity 0 (see updateShipGlow()/resetBuildups()); intensity, distance and
+    // colour are plain uniforms and safe to animate every frame.
     this.shipLight = new THREE.PointLight(0x00ff00, 0, 0) // Start with green, 0 intensity, 0 distance
     this.shipLight.position.copy(this.position)
     this.shipLight.castShadow = false // Disable shadows for performance
   }
 
+  /**
+   * The ship's single dynamic light. It is mounted by Game once at startup and
+   * must never be added/removed (or hidden) again at runtime — see
+   * createShipLight() for the program-cache reason.
+   */
   public getShipLight(): THREE.PointLight | null {
     return this.shipLight
   }
 
   private createShield() {
-    // Remove old shield layers if they exist
-    this.shieldGlowLayers.forEach(layer => {
+    // Remove old shield layers if they exist (their cached meshes are re-added below)
+    for (let i = 0; i < this.shieldGlowLayers.length; i++) {
+      const layer = this.shieldGlowLayers[i]
       if (layer.parent) {
         layer.parent.remove(layer)
       }
-    })
+    }
     this.shieldGlowLayers = []
 
+    // Ring meshes are built once and reused for every shield grant: creating 15
+    // RingGeometry + material pairs per pickup leaked their GPU buffers (the old
+    // layers were dropped from the scene without dispose()).
+    if (this.shieldRingCache.length === 0) {
+      this.buildShieldRings()
+    }
+
+    for (let i = 0; i < this.shieldRingCache.length; i++) {
+      const shieldMesh = this.shieldRingCache[i]
+      const shieldMaterial = shieldMesh.material as THREE.MeshBasicMaterial
+
+      // Restore the pristine look — a previous shield may have expired while the
+      // rings were in the low-shield warning state (red pulse).
+      shieldMaterial.color.setHex(shieldMesh.userData.baseColor)
+      shieldMaterial.opacity = shieldMesh.userData.baseOpacity
+      shieldMesh.userData.warningMode = false
+
+      shieldMesh.position.copy(this.position)
+      shieldMesh.position.z = -0.2 - (i * 0.001) // Behind buildup glow in z-order
+      this.shieldGlowLayers.push(shieldMesh)
+
+      // Add to scene if available
+      if (this.scene) {
+        this.scene.add(shieldMesh)
+      }
+    }
+
+    // Update visibility based on current hits
+    this.updateShieldVisibility()
+  }
+
+  /** One-time creation of the reusable shield ring meshes (see createShield). */
+  private buildShieldRings(): void {
     // Create rotating rings - smaller size (ship radius is 0.65)
     // Create maximum possible rings (will hide based on hits remaining)
     const maxRings = 15 // Match max shield hits
@@ -233,26 +335,18 @@ export class Ship extends Entity {
       shieldMesh.userData.baseColor = ringColor
       shieldMesh.userData.ringIndex = i // Track which ring this is
 
-      this.shieldGlowLayers.push(shieldMesh)
-
-      // Add to scene if available
-      if (this.scene) {
-        this.scene.add(shieldMesh)
-      }
+      this.shieldRingCache.push(shieldMesh)
     }
-
-    // Update visibility based on current hits
-    this.updateShieldVisibility()
   }
   
   private updateShieldVisibility(): void {
     // Show only rings corresponding to remaining hits
     // Each hit shows/hides one ring (outer rings disappear first)
-    this.shieldGlowLayers.forEach((layer, index) => {
-      const ringIndex = layer.userData.ringIndex
+    for (let i = 0; i < this.shieldGlowLayers.length; i++) {
+      const layer = this.shieldGlowLayers[i]
       // Show ring if its index is less than current hits
-      layer.visible = ringIndex < this.shieldHits
-    })
+      layer.visible = layer.userData.ringIndex < this.shieldHits
+    }
   }
 
   public enableShield(scene: THREE.Scene): void {
@@ -265,12 +359,14 @@ export class Ship extends Entity {
   
   public disableShield(): void {
     this.hasShield = false;
-    // Remove all shield glow layers
-    this.shieldGlowLayers.forEach(layer => {
+    // Remove all shield glow layers (kept in shieldRingCache for reuse)
+    for (let i = 0; i < this.shieldGlowLayers.length; i++) {
+      const layer = this.shieldGlowLayers[i]
+      layer.visible = false
       if (layer.parent) {
         layer.parent.remove(layer)
       }
-    })
+    }
     this.shieldGlowLayers = []
 
     // No need to restore buildup glow - it was never hidden
@@ -280,16 +376,17 @@ export class Ship extends Entity {
     return this.hasShield;
   }
 
-  public update(deltaTime: number, input: Input, particleSystem?: ParticleSystem, soundManager?: SoundManager) {
+  public update(deltaTime: number, input: ShipInput, particleSystem?: ParticleSystem, soundManager?: SoundManager) {
     const currentTime = performance.now() / 1000; // Convert to seconds
 
     // Handle approach animation (level 1 intro) - takes priority over all controls
+    GameMark('s1')
     if (this.isApproaching) {
       this.updateApproachAnimation(deltaTime)
-      // Update glow layers position during approach
-      this.buildupGlowLayers.forEach((layer, index) => {
-        layer.position.set(this.position.x, this.position.y, -0.1 - (index * 0.01))
-      })
+      // Update glow layers position during approach (indexed: no per-frame closure)
+      for (let i = 0; i < this.buildupGlowLayers.length; i++) {
+        this.buildupGlowLayers[i].position.set(this.position.x, this.position.y, -0.1 - (i * 0.01))
+      }
       // Update ship light position during approach
       if (this.shipLight) {
         this.shipLight.position.copy(this.position)
@@ -311,13 +408,14 @@ export class Ship extends Entity {
     // Update freeze timers
     if (this.isFrozenFire && currentTime >= this.fireFreezeEndTime) {
       this.isFrozenFire = false;
-      // Restore normal color when fire freeze ends
-      this.updateShipGlow()
+      // Restore normal color when fire freeze ends (force: the glow layers were
+      // hidden by the frozen tint, and the buildup/power-up gate below cannot see that)
+      this.updateShipGlow(true)
     }
     if (this.isFrozenThrust && currentTime >= this.thrustFreezeEndTime) {
       this.isFrozenThrust = false;
       // Restore normal color when thrust freeze ends
-      this.updateShipGlow()
+      this.updateShipGlow(true)
     }
 
     // Visual feedback for freeze states (tint ship material and hide glow)
@@ -328,31 +426,19 @@ export class Ship extends Entity {
       material.color.setHex(0xff66ff)
       material.emissive.setHex(0xff66ff)
       material.emissiveIntensity = 0.4
-      // Hide buildup glow layers
-      this.buildupGlowLayers.forEach(layer => {
-        const glowMaterial = layer.material as THREE.MeshBasicMaterial
-        glowMaterial.opacity = 0
-      })
+      this.hideBuildupGlow()
     } else if (this.isFrozenFire) {
       // Fire frozen: Bright cyan-blue tint (very visible)
       material.color.setHex(0x00ccff)
       material.emissive.setHex(0x00ccff)
       material.emissiveIntensity = 0.4
-      // Hide buildup glow layers
-      this.buildupGlowLayers.forEach(layer => {
-        const glowMaterial = layer.material as THREE.MeshBasicMaterial
-        glowMaterial.opacity = 0
-      })
+      this.hideBuildupGlow()
     } else if (this.isFrozenThrust) {
       // Thrust frozen: Bright orange tint (very visible)
       material.color.setHex(0xffaa00)
       material.emissive.setHex(0xffaa00)
       material.emissiveIntensity = 0.4
-      // Hide buildup glow layers
-      this.buildupGlowLayers.forEach(layer => {
-        const glowMaterial = layer.material as THREE.MeshBasicMaterial
-        glowMaterial.opacity = 0
-      })
+      this.hideBuildupGlow()
     } else if (!this.isInvincible) {
       // Normal: Green (only restore if not invincible, to avoid affecting blink)
       material.color.setHex(0x00ff00)
@@ -370,6 +456,7 @@ export class Ship extends Entity {
 
     // Update power-up timers and expire old effects
     this.updatePowerUpTimers(currentTime);
+    GameMark('s3')
 
     // Handle rotation with angular velocity for smooth, precise control
     if (input.isPressed('ArrowLeft')) {
@@ -413,19 +500,26 @@ export class Ship extends Entity {
       this.velocity.y += forwardY * this.acceleration * deltaTime
 
       // Create thrust particle effect
+      GameMark('s5')
       if (particleSystem) {
         particleSystem.createThrustEffect(this.position, this.rotation);
       }
+      GameMark('s6')
 
       // Play thrust sound
       if (soundManager) {
         soundManager.playThrust();
       }
+      GameMark('s8')
 
-      // Limit maximum velocity
-      const speed = this.velocity.length()
-      if (speed > this.maxVelocity) {
-        this.velocity.normalize().multiplyScalar(this.maxVelocity)
+      // Limit maximum velocity (squared compare: one sqrt only when actually over the cap)
+      const vx = this.velocity.x
+      const vy = this.velocity.y
+      const speedSq = vx * vx + vy * vy
+      if (speedSq > this.maxVelocity * this.maxVelocity) {
+        const scale = this.maxVelocity / Math.sqrt(speedSq)
+        this.velocity.x = vx * scale
+        this.velocity.y = vy * scale
       }
     } else if (input.isPressed('ArrowDown') && !this.isFrozenThrust) {
       // Brake - apply strong friction
@@ -433,7 +527,7 @@ export class Ship extends Entity {
       this.velocity.multiplyScalar(0.90) // Strong brake
 
       // Stop completely when very slow
-      if (this.velocity.length() < 0.1) {
+      if (this.velocity.x * this.velocity.x + this.velocity.y * this.velocity.y < 0.01) {
         this.velocity.set(0, 0, 0)
       }
     } else {
@@ -441,7 +535,7 @@ export class Ship extends Entity {
       this.velocity.multiplyScalar(this.friction)
 
       // Stop completely when very slow to avoid endless drift
-      if (this.velocity.length() < 0.05) {
+      if (this.velocity.x * this.velocity.x + this.velocity.y * this.velocity.y < 0.0025) {
         this.velocity.set(0, 0, 0)
       }
     }
@@ -455,9 +549,9 @@ export class Ship extends Entity {
     this.mesh.rotation.z = this.rotation
 
     // Update buildup glow layers positions (circles don't need rotation)
-    this.buildupGlowLayers.forEach((layer, index) => {
-      layer.position.set(this.position.x, this.position.y, -0.1 - (index * 0.01))
-    })
+    for (let i = 0; i < this.buildupGlowLayers.length; i++) {
+      this.buildupGlowLayers[i].position.set(this.position.x, this.position.y, -0.1 - (i * 0.01))
+    }
 
     // Update ship light position
     if (this.shipLight) {
@@ -465,76 +559,84 @@ export class Ship extends Entity {
     }
 
     // Update shield glow layers positions and rotation if active
-    this.shieldGlowLayers.forEach((layer, index) => {
-      layer.position.set(this.position.x, this.position.y, -0.2 - (index * 0.001))
+    // (indexed loop, and material writes only while the low-shield warning is
+    // active or when leaving it — steady state is zero material churn)
+    const shieldWarning = this.hasShield && this.shieldHits === 1
+    for (let i = 0; i < this.shieldGlowLayers.length; i++) {
+      const layer = this.shieldGlowLayers[i]
+      layer.position.set(this.position.x, this.position.y, -0.2 - (i * 0.001))
       // Rotate each ring at its own speed for dynamic effect
       const rotationSpeed = layer.userData.rotationSpeed || 0
       layer.rotation.z += rotationSpeed * deltaTime
 
-      if (layer.visible) {
-        const material = layer.material as THREE.MeshBasicMaterial
-        const baseOpacity = layer.userData.baseOpacity || 0.7
-        const baseColor = layer.userData.baseColor || 0x00ffff
+      if (!layer.visible) continue
 
-        // Dramatic pulse effect when shield is about to run out (1 hit remaining)
-        if (this.hasShield && this.shieldHits === 1) {
-          // Change color to dark red/orange warning
-          material.color.setHex(0xff3300) // Dark orange-red
-          // Rapid pulsing at 8Hz with dramatic fade (0.1 to 1.0 opacity)
-          const pulse = Math.sin(currentTime * 8 * Math.PI * 2) * 0.5 + 0.5
-          material.opacity = baseOpacity * (0.1 + 0.9 * pulse)
-        } else {
-          // Restore gradual color and steady opacity
-          material.color.setHex(baseColor)
-          material.opacity = baseOpacity
+      const layerMaterial = layer.material as THREE.MeshBasicMaterial
+
+      if (shieldWarning) {
+        const baseOpacity = layer.userData.baseOpacity || 0.7
+        // The warning colour only changes on entering the state (one setHex per
+        // ring instead of one per ring per frame); the pulse below is per frame.
+        if (!layer.userData.warningMode) {
+          layerMaterial.color.setHex(0xff3300) // Dark orange-red
+          layer.userData.warningMode = true
         }
+        // Rapid pulsing at 8Hz with dramatic fade (0.1 to 1.0 opacity)
+        const pulse = Math.sin(currentTime * 8 * Math.PI * 2) * 0.5 + 0.5
+        layerMaterial.opacity = baseOpacity * (0.1 + 0.9 * pulse)
+      } else if (layer.userData.warningMode) {
+        // Leaving warning state: restore gradual color and steady opacity once
+        layerMaterial.color.setHex(layer.userData.baseColor || 0x00ffff)
+        layerMaterial.opacity = layer.userData.baseOpacity || 0.7
+        layer.userData.warningMode = false
       }
-    })
+    }
 
     // Update rotating weapon system if active
     if (this.rotatingWeaponSystem) {
       this.rotatingWeaponSystem.update(deltaTime, this.position);
     }
+    GameMark('s10')
   }
 
+  /** Rear fire. The returned array is reused (see rearShotBullets) — consume it synchronously. */
   public shootRear(): Bullet[] | null {
     const currentTime = performance.now() / 1000
 
     // Only fire if we have rear fire buildups and enough time has passed (and not frozen)
     if (this.rearFireBuildups > 0 && currentTime - this.lastRearShotTime >= this.rearFireInterval && !this.isFrozenFire) {
       this.lastRearShotTime = currentTime
-      const bullets: Bullet[] = []
+      const bullets = this.rearShotBullets
+      bullets.length = 0
+
+      // Everything below is constant for the whole burst — hoisted out of the loop
+      const rearOffsetX = Math.sin(-this.rotation) * -0.65
+      const rearOffsetY = Math.cos(-this.rotation) * -0.65
+      const rearRotation = this.rotation + Math.PI
+      const rearFirepower = Math.round(this.getEffectiveFirepower() * 0.6) // ~60% of front bullet scale
 
       // Fire one rear bullet per buildup level (up to 5)
       for (let i = 0; i < this.rearFireBuildups; i++) {
-        // Calculate rear position (opposite of nose)
-        const rearOffsetX = Math.sin(-this.rotation) * -0.65
-        const rearOffsetY = Math.cos(-this.rotation) * -0.65
-
-        const bulletPosition = new THREE.Vector3(
+        const bulletPosition = this.bulletSpawnPos.set(
           this.position.x + rearOffsetX,
           this.position.y + rearOffsetY,
           this.position.z
         )
 
-        // Rear bullets fire backward (opposite rotation)
-        const rearRotation = this.rotation + Math.PI
-
         // Rear bullets: 1/2 speed, smaller base size, but grow with firepower buildups
-        // Red color to distinguish from forward shots
-        const bullet = new Bullet()
-        bullet.activate(
+        // Red color to distinguish from forward shots (pooled, no per-shot allocation)
+        const bullet = this.createBullet(
           bulletPosition,
           rearRotation,
           0xff4444, // Red color for rear fire
           0, // No long range level
           7.5, // Half speed
           0, // No range buildups applied
-          Math.round(this.getEffectiveFirepower() * 0.6) // Rear fire grows at ~60% of front bullet scale
+          rearFirepower
         )
 
-        // Add ship's velocity to bullet's velocity
-        bullet.setVelocity(bullet.getVelocity().add(this.velocity))
+        // Add ship's velocity to bullet's velocity (in-place, no Vector3 clone)
+        bullet.addVelocity(this.velocity)
 
         bullets.push(bullet)
       }
@@ -544,6 +646,7 @@ export class Ship extends Entity {
     return null
   }
 
+  /** Forward fire. A spread-shot result array is reused (see shotBullets) — consume it synchronously. */
   public shoot(): Bullet | Bullet[] | null {
     const currentTime = performance.now() / 1000; // Convert to seconds
 
@@ -567,9 +670,10 @@ export class Ship extends Entity {
       this.lastShotTime = currentTime
 
       switch (this.weaponMode) {
-        case 'spread':
+        case 'spread': {
           // Create bullets in a spread pattern based on level
-          const bullets: Bullet[] = [];
+          const bullets = this.shotBullets
+          bullets.length = 0
 
           // Get spread level from powerup
           const spreadData = this.activePowerUps.get('spreadShot')
@@ -587,6 +691,10 @@ export class Ship extends Entity {
           const spreadAngle = spreadLevel === 1 ? 0.2 : spreadLevel === 2 ? 0.25 : spreadLevel === 3 ? 0.3 : spreadLevel === 4 ? 0.35 : 0.4
           const spreadStep = spreadAngle / Math.max(spreadBulletCount - 1, 1)
 
+          // Both are constant for the whole burst — hoisted out of the per-bullet loop
+          const longRangeLevel = this.getLongRangeLevel()
+          const firepower = this.getEffectiveFirepower()
+
           for (let i = 0; i < spreadBulletCount; i++) {
             const offset = i - (spreadBulletCount - 1) / 2
             const spreadAngle = this.rotation + offset * spreadStep
@@ -595,23 +703,23 @@ export class Ship extends Entity {
             const noseOffsetX = Math.sin(-spreadAngle) * 0.65
             const noseOffsetY = Math.cos(-spreadAngle) * 0.65
 
-            const bulletPosition = new THREE.Vector3(
+            const bulletPosition = this.bulletSpawnPos.set(
               this.position.x + noseOffsetX,
               this.position.y + noseOffsetY,
               this.position.z
             )
 
-            // Create bullet with ship's rotation, current weapon color, longRange level, and buildup bonuses
-            const bullet = new Bullet()
-            bullet.activate(bulletPosition, spreadAngle, this.currentBulletColor, this.getLongRangeLevel(), undefined, this.rangeBuildups, this.getEffectiveFirepower())
+            // Create bullet with ship's rotation, current weapon color, longRange level, and buildup bonuses (pooled)
+            const bullet = this.createBullet(bulletPosition, spreadAngle, this.currentBulletColor, longRangeLevel, undefined, this.rangeBuildups, firepower)
 
-            // Add ship's velocity to bullet's velocity
-            bullet.setVelocity(bullet.getVelocity().add(this.velocity))
+            // Add ship's velocity to bullet's velocity (in-place, no Vector3 clone)
+            bullet.addVelocity(this.velocity)
 
             bullets.push(bullet);
           }
 
           return bullets;
+        }
 
         case 'single':
         default:
@@ -620,18 +728,17 @@ export class Ship extends Entity {
           const noseOffsetX = Math.sin(-this.rotation) * 0.65
           const noseOffsetY = Math.cos(-this.rotation) * 0.65
 
-          const bulletPosition = new THREE.Vector3(
+          const bulletPosition = this.bulletSpawnPos.set(
             this.position.x + noseOffsetX,
             this.position.y + noseOffsetY,
             this.position.z
           )
 
-          // Create bullet with ship's rotation, current weapon color, longRange level, and buildup bonuses
-          const bullet = new Bullet()
-          bullet.activate(bulletPosition, this.rotation, this.currentBulletColor, this.getLongRangeLevel(), undefined, this.rangeBuildups, this.getEffectiveFirepower())
+          // Create bullet with ship's rotation, current weapon color, longRange level, and buildup bonuses (pooled)
+          const bullet = this.createBullet(bulletPosition, this.rotation, this.currentBulletColor, this.getLongRangeLevel(), undefined, this.rangeBuildups, this.getEffectiveFirepower())
 
-          // Add ship's velocity to bullet's velocity
-          bullet.setVelocity(bullet.getVelocity().add(this.velocity))
+          // Add ship's velocity to bullet's velocity (in-place, no Vector3 clone)
+          bullet.addVelocity(this.velocity)
 
           return bullet;
       }
@@ -872,16 +979,23 @@ export class Ship extends Entity {
   }
 
   // Timer checking and expiration
+  // (stable callback field: a fresh arrow per frame would allocate on every update)
+  private powerUpTimerNow = 0
+  private readonly expireIfElapsed = (powerUp: ActivePowerUpState, type: string): void => {
+    if (this.powerUpTimerNow >= powerUp.endTime) {
+      this.expirePowerUp(type)
+    }
+  }
+
   private updatePowerUpTimers(currentTime: number): void {
-    this.activePowerUps.forEach((powerUp, type) => {
-      if (currentTime >= powerUp.endTime) {
-        this.expirePowerUp(type)
-      }
-    })
+    this.powerUpTimerNow = currentTime
+    this.activePowerUps.forEach(this.expireIfElapsed)
   }
 
   private expirePowerUp(type: string): void {
     this.activePowerUps.delete(type)
+    // Keep the view map in sync so it keeps mirroring activePowerUps' key order.
+    this.activePowerUpViews.delete(type)
 
     switch (type) {
       case 'rapidFire':
@@ -908,23 +1022,47 @@ export class Ship extends Entity {
     }
   }
 
+  // Stable callback field for fillActivePowerUps() (see powerUpViewTarget).
+  private readonly syncPowerUpView = (powerUp: ActivePowerUpState, type: string): void => {
+    const out = this.powerUpViewTarget
+    if (out === null) return
+
+    const remaining = Math.max(0, powerUp.endTime - this.powerUpViewNow)
+    // Same 10s / 15s bar scale the HUD has always used.
+    const maxDuration = (type === 'scoreMultiplier' || type === 'shield') ? 15 : 10
+
+    let view = out.get(type)
+    if (!view) {
+      // Allocated once per power-up activation, never per frame.
+      view = { remaining, data: { percent: 0, hits: undefined } }
+      out.set(type, view)
+    }
+    view.remaining = remaining
+    view.data.percent = (remaining / maxDuration) * 100
+    view.data.hits = powerUp.hits
+  }
+
+  /**
+   * Zero-allocation variant of getActivePowerUps(): rewrites `out` in place,
+   * reusing its entries and their view objects. Key order matches
+   * activePowerUps' insertion order (views are dropped in expirePowerUp()).
+   * The map is reused between calls, so copy it to keep a snapshot.
+   */
+  public fillActivePowerUps(out: Map<string, ActivePowerUpView>): Map<string, ActivePowerUpView> {
+    this.powerUpViewNow = performance.now() / 1000
+    this.powerUpViewTarget = out
+    this.activePowerUps.forEach(this.syncPowerUpView)
+    this.powerUpViewTarget = null
+    return out
+  }
+
+  /**
+   * Active power-ups for the HUD. Returns the ship's reused view map (see
+   * fillActivePowerUps) — the shape is unchanged, but the returned Map is the
+   * same instance on every call, so callers must consume it synchronously.
+   */
   public getActivePowerUps(): Map<string, { remaining: number, data?: any }> {
-    const currentTime = performance.now() / 1000
-    const result = new Map()
-
-    this.activePowerUps.forEach((powerUp, type) => {
-      const remaining = Math.max(0, powerUp.endTime - currentTime)
-      let maxDuration = 10 // Default for weapons
-      if (type === 'scoreMultiplier' || type === 'shield') maxDuration = 15
-
-      const percent = (remaining / maxDuration) * 100
-      result.set(type, {
-        remaining,
-        data: { percent, hits: powerUp.hits }
-      })
-    })
-
-    return result
+    return this.fillActivePowerUps(this.activePowerUpViews)
   }
 
   // Buildup system methods
@@ -994,13 +1132,21 @@ export class Ship extends Entity {
            this.rearFireBuildups >= this.maxRearFireBuildups
   }
 
-  private updateShipGlow(): void {
+  private updateShipGlow(force: boolean = false): void {
     const totalBuildups = this.speedBuildups + this.rangeBuildups + this.firepowerBuildups + this.rearFireBuildups
+    const activePowerUpCount = this.activePowerUps.size
+
+    // Everything below is a pure function of (buildup totals, active power-up
+    // count) and the static layer setup, but update() calls it every frame.
+    // Skip the material/light/glow writes while neither input has changed.
+    if (!force && totalBuildups === this.glowBuildupTotal && activePowerUpCount === this.glowPowerUpCount) {
+      return
+    }
+    this.glowBuildupTotal = totalBuildups
+    this.glowPowerUpCount = activePowerUpCount
+
     // Cap glow intensity at 1.0 across full buildup range (max 45 buildups)
     this.shipGlowIntensity = Math.min(totalBuildups / 45, 1.0)
-
-    // Calculate dominant buildup type for color mixing
-    const maxBuildups = Math.max(this.speedBuildups, this.rangeBuildups, this.firepowerBuildups, this.rearFireBuildups)
 
     // Color scheme:
     // Speed = Cyan (0x00ffff) - fast movement
@@ -1055,7 +1201,6 @@ export class Ship extends Entity {
       let lightIntensity = this.shipGlowIntensity * 4.0 // 0 to 4.0 from buildups alone (doubled)
 
       // Add bonus intensity from active power-ups (each adds 0.5)
-      const activePowerUpCount = this.activePowerUps.size
       lightIntensity += activePowerUpCount * 0.5
 
       // Cap at reasonable maximum (godly glow at full power)
@@ -1070,8 +1215,12 @@ export class Ship extends Entity {
       this.shipLight.color.setHex(glowColor)
     }
 
-    // Update all glow layers for soft, multi-layered glow effect
-    this.buildupGlowLayers.forEach((layer) => {
+    // Update all glow layers for soft, multi-layered glow effect (indexed loop:
+    // no closure per call)
+    const intensityMultiplier = Math.min(totalBuildups / 45, 1.0)
+    const glowScale = 1.0 + Math.min(totalBuildups * 0.009, 0.4)
+    for (let i = 0; i < this.buildupGlowLayers.length; i++) {
+      const layer = this.buildupGlowLayers[i]
       const glowMaterial = layer.material as THREE.MeshBasicMaterial
       glowMaterial.color.setHex(outlineColor)
 
@@ -1080,19 +1229,24 @@ export class Ship extends Entity {
         // Scale linearly based on total buildups across FULL RANGE (0-45)
         // Max buildups: Speed(10) + Range(10) + Firepower(20) + RearFire(5) = 45 total
         // At 1 buildup: 2.2%, At 10: 22%, At 20: 44%, At 30: 67%, At 45: 100%
-        const intensityMultiplier = Math.min(totalBuildups / 45, 1.0)
         const baseOpacity = layer.userData.baseOpacity as number
         glowMaterial.opacity = baseOpacity * intensityMultiplier
 
         // Scale grows from 1.0 to 1.4 across full buildup range (expanding glow)
         // At 45 buildups: 40% size increase
-        const glowScale = 1.0 + Math.min(totalBuildups * 0.009, 0.4)
         layer.scale.set(glowScale, glowScale, 1.0)
       } else {
         glowMaterial.opacity = 0
         layer.scale.set(1.0, 1.0, 1.0)
       }
-    })
+    }
+  }
+
+  /** Hide the buildup glow while a freeze effect tints the ship (indexed loop). */
+  private hideBuildupGlow(): void {
+    for (let i = 0; i < this.buildupGlowLayers.length; i++) {
+      (this.buildupGlowLayers[i].material as THREE.MeshBasicMaterial).opacity = 0
+    }
   }
 
   public resetBuildups(): void {
@@ -1101,6 +1255,10 @@ export class Ship extends Entity {
     this.firepowerBuildups = 0
     this.rearFireBuildups = 0
     this.shipGlowIntensity = 0.0
+    // State was reset by hand below; let the next updateShipGlow() recompute
+    // instead of short-circuiting on the previous input values.
+    this.glowBuildupTotal = -1
+    this.glowPowerUpCount = -1
 
     // Reset stats to base values
     this.acceleration = this.baseAcceleration
@@ -1159,6 +1317,18 @@ export class Ship extends Entity {
 
   public getFirepowerBuildups(): number {
     return this.firepowerBuildups
+  }
+
+  /**
+   * Strength (0..1) of the anti-gravity field projected by the shield aura.
+   *
+   * The field is deliberately a property of the visible aura: no shield means
+   * no rings, so it means no push either. A fresh pickup (3 hits) is a subtle
+   * ~0.31, a fully stacked 15-hit shield is 1.
+   */
+  public getForceFieldStrength(): number {
+    if (!this.hasShield || this.shieldHits <= 0) return 0
+    return strengthFromShieldHits(this.shieldHits)
   }
 
   public getRearFireBuildups(): number {

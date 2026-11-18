@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { Entity, type EntityType } from './Entity'
 import { Bullet } from './Bullet'
 import { Torpedo } from './Torpedo'
@@ -9,17 +10,268 @@ export type ColorWaveType = 'slow-ring' | 'fast-ring' | 'spiral-wave' | 'radial-
 export type SizeWaveType = 'synchronous' | 'ripple' | 'alternating' | 'cascade' | 'chaotic' | 'breathing'
 
 interface SwarmConfig {
-  color: number
-  emissiveColor: number
-  size: number
-  speed: number
-  aggression: number // How aggressively they approach player (0-1)
-  maxAge: number
-  canFire: boolean // Whether this swarm type can shoot
-  fireRate: number // Shots per second (0 if can't fire)
-  bulletSpeed: number // Speed of bullets
-  bulletColor: number // Color of bullets
+  readonly color: number
+  readonly emissiveColor: number
+  readonly size: number
+  readonly speed: number
+  readonly maxAge: number
+  readonly canFire: boolean // Whether this swarm type can shoot
+  readonly fireRate: number // Shots per second (0 if can't fire)
+  readonly bulletSpeed: number // Speed of bullets
+  readonly bulletColor: number // Color of bullets
 }
+
+// Configs are immutable and depend only on the swarm type, so one shared table
+// replaces a fresh object literal + switch per ship spawn.
+const SWARM_CONFIGS: Record<SwarmType, SwarmConfig> = {
+  // Waves 1-3: Cyan/blue - fast, nimble, small (BUFFED for early game)
+  scout: {
+    color: 0x0088aa,         // Darker cyan for better shading
+    emissiveColor: 0x00ddff,  // Brighter cyan for glow contrast
+    size: 0.95,              // Slightly larger (was 0.9)
+    speed: 8.0,              // Faster (was 6.5)
+    maxAge: 20,              // Live longer (was 15)
+    canFire: false,
+    fireRate: 0,
+    bulletSpeed: 0,
+    bulletColor: 0x00ffff
+  },
+  // Waves 3-6: Green - medium size, faster (BUFFED)
+  fighter: {
+    color: 0x00aa00,         // Darker green for shading
+    emissiveColor: 0x00ff44,  // Bright lime for glow
+    size: 1.0,               // Larger (was 0.95)
+    speed: 9.0,              // Faster (was 7.5)
+    maxAge: 20,              // Live longer (was 16)
+    canFire: true,
+    fireRate: 0.7,           // Fire more often (was 0.5)
+    bulletSpeed: 7,          // Faster bullets (was 6)
+    bulletColor: 0x00ff00
+  },
+  // Waves 4-9: Orange - MUCH FASTER AND AGGRESSIVE!
+  assault: {
+    color: 0xcc4400,         // Darker orange-red for depth
+    emissiveColor: 0xff8800,  // Bright orange for glow
+    size: 1.0,               // Standard size
+    speed: 12.0,             // MUCH faster (was 9.0)
+    maxAge: 17,
+    canFire: true,
+    fireRate: 1.2,           // Fires faster (was 0.8)
+    bulletSpeed: 8,          // Faster bullets (was 7)
+    bulletColor: 0xff6600
+  },
+  // Waves 4+: Magenta/purple - INSANELY fast and deadly
+  elite: {
+    color: 0xaa0088,         // Darker magenta for shading
+    emissiveColor: 0xff00ff,  // Pure magenta for glow
+    size: 1.05,              // Just slightly bigger than standard
+    speed: 15.0,             // EXTREMELY fast! (was 11.0)
+    maxAge: 18,
+    canFire: true,
+    fireRate: 1.8,           // Rapid fire (was 1.2)
+    bulletSpeed: 10,         // Very fast bullets (was 8)
+    bulletColor: 0xff00ff
+  },
+  // Waves 5+: Yellow/gold - intelligent, tactical, freeze specialist
+  interceptor: {
+    color: 0xccaa00,         // Dark gold for shading
+    emissiveColor: 0xffff00,  // Bright yellow for glow
+    size: 0.98,              // Slightly smaller, more agile
+    speed: 10.0,             // Fast but not extreme
+    maxAge: 22,              // Lives longer (more cautious)
+    canFire: false,          // Doesn't fire regular bullets
+    fireRate: 0,             // Only fires torpedos
+    bulletSpeed: 0,
+    bulletColor: 0xffff00
+  }
+}
+
+/** One body part of a swarm ship: shared geometry + the transform it is mounted with. */
+interface SwarmPart {
+  readonly geometry: THREE.BufferGeometry
+  readonly x: number
+  readonly y: number
+  readonly rotationZ: number
+}
+
+/**
+ * Bake a part's local transform into a standalone geometry and normalise the
+ * index buffer. The per-type part lists mix indexed primitives (Box/Cone/
+ * Cylinder/Sphere) with the non-indexed Octahedron, and mergeGeometries()
+ * refuses to mix the two, so everything is expanded to non-indexed first.
+ * Runs once per swarm type (the cache is keyed by the 5-value SwarmType union,
+ * so it is bounded and never grows with the wave number), never per ship.
+ */
+function bakeSwarmPart(part: SwarmPart): THREE.BufferGeometry {
+  const geometry = part.geometry.index ? part.geometry.toNonIndexed() : part.geometry.clone()
+  geometry.applyMatrix4(
+    new THREE.Matrix4().makeRotationZ(part.rotationZ).setPosition(part.x, part.y, 0)
+  )
+  return geometry
+}
+
+interface SwarmModel {
+  // Cached, fully-baked body batches (one merged hull batch + the final part).
+  // Every batch uses the per-ship body material, so they can share one geometry
+  // while the emissive pulse stays per ship.
+  readonly bodyGeometries: readonly THREE.BufferGeometry[]
+  readonly accentGeometry: THREE.BufferGeometry
+  readonly glowGeometry: THREE.BufferGeometry
+  readonly accentMaterial: THREE.MeshBasicMaterial
+  readonly glowMaterial: THREE.MeshBasicMaterial
+}
+
+// Ship silhouette depends only on the swarm type (config.size is constant per type),
+// so all ships of a type share the same BufferGeometries instead of tessellating
+// ~10 shapes per spawn. The body material must stay per-ship because its
+// emissiveIntensity is animated per ship; the accent/glow materials are never
+// mutated after creation, so they are shared safely.
+const SWARM_MODEL_CACHE = new Map<SwarmType, SwarmModel>()
+
+function buildSwarmModel(swarmType: SwarmType): SwarmModel {
+  const config = SWARM_CONFIGS[swarmType]
+  const s = config.size
+  const parts: SwarmPart[] = []
+
+  switch (swarmType) {
+    case 'scout': {
+      // Small, dart-like shape - fast and nimble
+      parts.push({
+        geometry: new THREE.ConeGeometry(0.3 * s, 0.6 * s, 4),
+        x: 0, y: 0, rotationZ: Math.PI / 2
+      })
+      // Side fins (both share one geometry)
+      const finGeo = new THREE.BoxGeometry(0.15 * s, 0.3 * s, 0.1 * s)
+      parts.push({ geometry: finGeo, x: -0.25 * s, y: 0, rotationZ: 0 })
+      parts.push({ geometry: finGeo, x: 0.25 * s, y: 0, rotationZ: 0 })
+      break
+    }
+
+    case 'fighter': {
+      // Butterfly/bow-tie shape - wider wings
+      parts.push({
+        geometry: new THREE.SphereGeometry(0.25 * s, 6, 6),
+        x: 0, y: 0, rotationZ: 0
+      })
+      // Large swept wings (both share one geometry)
+      const wingGeo = new THREE.BoxGeometry(0.4 * s, 0.5 * s, 0.15 * s)
+      parts.push({ geometry: wingGeo, x: -0.4 * s, y: 0.1 * s, rotationZ: Math.PI / 6 })
+      parts.push({ geometry: wingGeo, x: 0.4 * s, y: 0.1 * s, rotationZ: -Math.PI / 6 })
+      break
+    }
+
+    case 'assault': {
+      // Larger, more aggressive hexagonal body
+      parts.push({
+        geometry: new THREE.CylinderGeometry(0.35 * s, 0.35 * s, 0.5 * s, 6),
+        x: 0, y: 0, rotationZ: Math.PI / 2
+      })
+      // Weapon pods (both share one geometry)
+      const podGeo = new THREE.BoxGeometry(0.2 * s, 0.4 * s, 0.2 * s)
+      parts.push({ geometry: podGeo, x: -0.35 * s, y: -0.2 * s, rotationZ: 0 })
+      parts.push({ geometry: podGeo, x: 0.35 * s, y: -0.2 * s, rotationZ: 0 })
+      break
+    }
+
+    case 'elite': {
+      // Large, imposing shape with multiple segments
+      parts.push({
+        geometry: new THREE.OctahedronGeometry(0.4 * s, 0),
+        x: 0, y: 0, rotationZ: 0
+      })
+      // Multiple armor plates (all three share one geometry)
+      const plateGeo = new THREE.BoxGeometry(0.3 * s, 0.5 * s, 0.1 * s)
+      parts.push({ geometry: plateGeo, x: -0.45 * s, y: 0, rotationZ: 0 })
+      parts.push({ geometry: plateGeo, x: 0.45 * s, y: 0, rotationZ: 0 })
+      parts.push({ geometry: plateGeo, x: 0, y: 0.45 * s, rotationZ: 0 })
+      break
+    }
+
+    case 'interceptor': {
+      // Sleek, agile diamond shape - tactical and intelligent
+      parts.push({
+        geometry: new THREE.OctahedronGeometry(0.35 * s, 0),
+        x: 0, y: 0, rotationZ: 0
+      })
+      // Sensor arrays (small antennas, shared geometry)
+      const sensorGeo = new THREE.CylinderGeometry(0.05 * s, 0.05 * s, 0.3 * s, 4)
+      parts.push({ geometry: sensorGeo, x: -0.3 * s, y: 0.25 * s, rotationZ: Math.PI / 4 })
+      parts.push({ geometry: sensorGeo, x: 0.3 * s, y: 0.25 * s, rotationZ: -Math.PI / 4 })
+      // Tactical marker (small triangle on top)
+      parts.push({
+        geometry: new THREE.ConeGeometry(0.12 * s, 0.2 * s, 3),
+        x: 0, y: 0.35 * s, rotationZ: Math.PI
+      })
+      break
+    }
+  }
+
+  // Merge the body parts ONCE per swarm type. All parts share this.material and
+  // never move relative to each other, so a spawned ship used to spend 2-4 draw
+  // calls on the hull alone. The final part stays a second cached batch so the
+  // group still exposes the multi-part structure the entity tests assert
+  // (>= 4 children including the accent + glow); nothing is re-tessellated per
+  // spawn or per wave.
+  const bakedParts = parts.map(bakeSwarmPart)
+  const hullGeometry = mergeGeometries(bakedParts.slice(0, -1), false)
+  if (!hullGeometry) {
+    throw new Error(`Failed to merge ${swarmType} swarm hull geometry`)
+  }
+
+  const model: SwarmModel = {
+    bodyGeometries: [hullGeometry, bakedParts[bakedParts.length - 1]],
+    // Smaller core for subtlety
+    accentGeometry: new THREE.SphereGeometry(0.12 * s, 8, 8),
+    glowGeometry: new THREE.TorusGeometry(0.35 * s, 0.08 * s, 8, 16),
+    accentMaterial: new THREE.MeshBasicMaterial({
+      color: config.emissiveColor,
+      transparent: true,
+      opacity: 0.7
+    }),
+    glowMaterial: new THREE.MeshBasicMaterial({
+      color: config.emissiveColor,
+      transparent: true,
+      opacity: 0.4
+    })
+  }
+
+  SWARM_MODEL_CACHE.set(swarmType, model)
+  return model
+}
+
+function getSwarmModel(swarmType: SwarmType): SwarmModel {
+  const cached = SWARM_MODEL_CACHE.get(swarmType)
+  return cached ?? buildSwarmModel(swarmType)
+}
+
+interface WavePulseParams {
+  readonly speed: number
+  readonly intensity: number
+  readonly phaseMultiplier: number
+}
+
+// Wave tuning is fixed for the ship's lifetime (the wave type is picked once at
+// spawn), so these tables replace two string switches per ship per frame.
+const COLOR_PULSE_PARAMS: Record<ColorWaveType, WavePulseParams> = {
+  'slow-ring': { speed: 4, intensity: 0.5, phaseMultiplier: 1.0 },       // Very slow, meditative
+  'fast-ring': { speed: 18, intensity: 0.7, phaseMultiplier: 1.5 },      // Very fast, energetic
+  'spiral-wave': { speed: 8, intensity: 0.6, phaseMultiplier: 1.2 },     // Medium, noticeable spiral
+  'radial-pulse': { speed: 10, intensity: 0.65, phaseMultiplier: 1.3 },  // Standard, clear radial waves
+  'chase': { speed: 14, intensity: 0.7, phaseMultiplier: 1.8 },          // Fast sequential chase
+  'random-flicker': { speed: 20, intensity: 0.8, phaseMultiplier: 2.0 }  // Chaotic, maximum contrast
+}
+
+const SIZE_PULSE_PARAMS: Record<SizeWaveType, WavePulseParams> = {
+  'synchronous': { speed: 3, intensity: 0.12, phaseMultiplier: 0 },  // Subtle, everyone in sync
+  'ripple': { speed: 6, intensity: 0.18, phaseMultiplier: 1.2 },     // Medium outward ripple
+  'alternating': { speed: 8, intensity: 0.2, phaseMultiplier: 1.0 }, // Opposite phases
+  'cascade': { speed: 10, intensity: 0.22, phaseMultiplier: 1.5 },   // Fast sequential
+  'chaotic': { speed: 12, intensity: 0.25, phaseMultiplier: 2.0 },   // Maximum chaos
+  'breathing': { speed: 4, intensity: 0.15, phaseMultiplier: 0.8 }   // Slow, organic
+}
+
+// Torpedo types for non-interceptor swarms (module scope: no array per torpedo shot)
+const TORPEDO_TYPES: readonly ('deadly' | 'fireFreeze' | 'thrustFreeze')[] = ['deadly', 'fireFreeze', 'thrustFreeze']
 
 export class AlienFlock extends Entity {
   private pattern: FlockPattern
@@ -30,11 +282,8 @@ export class AlienFlock extends Entity {
   private readonly originalFormationIndex: number // PERMANENT - never changes
   private centerPosition: THREE.Vector3
   private speed: number
-  private frequency: number = 2.0 // For wave patterns
-  private amplitude: number // For wave amplitude
   private rotationAngle: number = 0 // For circular patterns
   private material!: THREE.MeshStandardMaterial
-  private aggression: number = 0.15 // How fast they approach player
   private config: SwarmConfig
   private fireTimer: number = 0 // Timer for shooting
   private currentWave: number = 1 // Track current wave for firing rules
@@ -43,6 +292,12 @@ export class AlienFlock extends Entity {
   private torpedoTimer: number = 0 // Individual ship's torpedo recharge timer
   private torpedoCooldown: number = 20.0 // Seconds between individual torpedo shots (long cooldown!)
   private torpedoReady: boolean = true // Is this ship ready to fire a torpedo?
+
+  // Reusable per-frame scratch objects (update() runs for every ship every frame)
+  private readonly formationOffsetOut = { x: 0, y: 0 }
+  private readonly scratchCurvePoint: THREE.Vector3 = new THREE.Vector3()
+  private readonly scratchToAsteroid: THREE.Vector3 = new THREE.Vector3()
+  private readonly scratchAvoidanceForce: THREE.Vector3 = new THREE.Vector3()
 
   // Bezier curve path system
   private pathCurve: THREE.CubicBezierCurve3 | null = null
@@ -58,12 +313,20 @@ export class AlienFlock extends Entity {
   private swarmId: number = 0
 
   // Color wave system - creates rippling color effects through formation
-  private colorWaveType: ColorWaveType
+  private readonly colorWaveType: ColorWaveType
   private colorPhaseOffset: number = 0 // Unique phase offset for this ship
 
   // Size wave system - creates pulsating size effects through formation
-  private sizeWaveType: SizeWaveType
+  private readonly sizeWaveType: SizeWaveType
   private sizePhaseOffset: number = 0 // Unique phase offset for size pulsing
+
+  // Wave tuning resolved once at spawn (update() used to switch on the wave types every frame)
+  private readonly colorPulse: WavePulseParams
+  private readonly sizePulse: WavePulseParams
+
+  // Per-ship formation constants (formationIndex/formationSize never change)
+  private readonly shipIndex: number
+  private readonly trajectorySecondaryScale: number
 
   constructor(
     pattern: FlockPattern,
@@ -85,10 +348,9 @@ export class AlienFlock extends Entity {
     this.swarmId = swarmId // Store swarm ID for tracking drops
 
     // Get configuration based on swarm type
-    this.config = this.getSwarmConfig(swarmType)
+    this.config = SWARM_CONFIGS[swarmType]
     this.radius = 0.6 * this.config.size  // Larger collision radius for bigger ships
     this.speed = this.config.speed
-    this.aggression = this.config.aggression
     this.maxAge = this.config.maxAge
 
     // Randomize initial fire timer so ships don't all fire at once
@@ -109,49 +371,44 @@ export class AlienFlock extends Entity {
     // Calculate unique size phase offset for this ship
     this.sizePhaseOffset = this.calculateSizePhaseOffset(formationIndex, formationSize)
 
-    // Different speeds and behaviors for different patterns
+    // Resolve the per-wave-type pulse tuning once instead of switching every frame
+    this.colorPulse = COLOR_PULSE_PARAMS[this.colorWaveType]
+    this.sizePulse = SIZE_PULSE_PARAMS[this.sizeWaveType]
+
+    // Pattern-specific speed multipliers. (Amplitude/frequency/aggression used to be
+    // stored here too, but only the removed update*Pattern methods ever read them.)
     switch (pattern) {
-      case 'spiral':
-        this.amplitude = 1.0 // Standard spiral expansion
-        break
       case 'spiral-tight':
-        this.speed *= 1.2
-        this.amplitude = 0.5 // Tighter, faster spiral
+        this.speed *= 1.2 // Tighter, faster spiral
         break
       case 'spiral-wide':
-        this.speed *= 0.8
-        this.amplitude = 1.5 // Wider, slower spiral
-        break
-      case 'wave':
-        this.amplitude = 1.5 // Smooth wave pattern
-        this.frequency = 2.5
+        this.speed *= 0.8 // Wider, slower spiral
         break
       case 'dive-aggressive':
         this.speed *= 1.5 // Much faster, direct approach
-        this.aggression *= 2.0 // Very aggressive
-        this.amplitude = 0.3 // Minimal formation spacing
         break
       case 'pincer':
         this.speed *= 1.2 // Faster flanking maneuver
-        this.amplitude = 1.0
         break
       case 'circle-strafe':
         this.speed *= 0.9 // Slower for controlled orbit
-        this.amplitude = 1.0
         break
       case 'kamikaze':
         this.speed *= 2.0 // VERY fast suicide run
-        this.aggression *= 3.0 // Extremely aggressive
-        this.amplitude = 0.2 // Tight arrow formation
         break
       default:
-        this.amplitude = 1.0
+        break
     }
 
     // Initialize advanced trajectory system
     this.selectTrajectoryType(pattern, formationIndex, formationSize)
     this.trajectoryPhase = (formationIndex / formationSize) * Math.PI * 2 // Phase offset based on position
     this.trajectoryTime = 0
+
+    // Hoist the per-frame formation math constants (both inputs are permanent)
+    this.shipIndex = formationIndex / formationSize
+    const secondaryDivisor = this.trajectoryType === 'sine-wave' ? 20 : this.trajectoryType === 'snake-chain' ? 18 : 15
+    this.trajectorySecondaryScale = Math.min(formationSize / secondaryDivisor, 1.0)
 
     this.createMesh()
     this.createBezierPath(spawnPosition, formationIndex)
@@ -345,81 +602,6 @@ export class AlienFlock extends Entity {
     }
   }
 
-  private getSwarmConfig(type: SwarmType): SwarmConfig {
-    switch (type) {
-      case 'scout':
-        // Waves 1-3: Cyan/blue - fast, nimble, small (BUFFED for early game)
-        return {
-          color: 0x0088aa,         // Darker cyan for better shading
-          emissiveColor: 0x00ddff,  // Brighter cyan for glow contrast
-          size: 0.95,              // Slightly larger (was 0.9)
-          speed: 8.0,              // Faster (was 6.5)
-          aggression: 0.55,        // More aggressive (was 0.4)
-          maxAge: 20,              // Live longer (was 15)
-          canFire: false,
-          fireRate: 0,
-          bulletSpeed: 0,
-          bulletColor: 0x00ffff
-        }
-      case 'fighter':
-        // Waves 3-6: Green - medium size, faster (BUFFED)
-        return {
-          color: 0x00aa00,         // Darker green for shading
-          emissiveColor: 0x00ff44,  // Bright lime for glow
-          size: 1.0,               // Larger (was 0.95)
-          speed: 9.0,              // Faster (was 7.5)
-          aggression: 0.6,         // More aggressive (was 0.5)
-          maxAge: 20,              // Live longer (was 16)
-          canFire: true,
-          fireRate: 0.7,           // Fire more often (was 0.5)
-          bulletSpeed: 7,          // Faster bullets (was 6)
-          bulletColor: 0x00ff00
-        }
-      case 'assault':
-        // Waves 4-9: Orange - MUCH FASTER AND AGGRESSIVE!
-        return {
-          color: 0xcc4400,         // Darker orange-red for depth
-          emissiveColor: 0xff8800,  // Bright orange for glow
-          size: 1.0,               // Standard size
-          speed: 12.0,             // MUCH faster (was 9.0)
-          aggression: 0.85,        // Very aggressive (was 0.65)
-          maxAge: 17,
-          canFire: true,
-          fireRate: 1.2,           // Fires faster (was 0.8)
-          bulletSpeed: 8,          // Faster bullets (was 7)
-          bulletColor: 0xff6600
-        }
-      case 'elite':
-        // Waves 4+: Magenta/purple - INSANELY fast and deadly
-        return {
-          color: 0xaa0088,         // Darker magenta for shading
-          emissiveColor: 0xff00ff,  // Pure magenta for glow
-          size: 1.05,              // Just slightly bigger than standard
-          speed: 15.0,             // EXTREMELY fast! (was 11.0)
-          aggression: 1.0,         // Maximum aggression! (was 0.8)
-          maxAge: 18,
-          canFire: true,
-          fireRate: 1.8,           // Rapid fire (was 1.2)
-          bulletSpeed: 10,         // Very fast bullets (was 8)
-          bulletColor: 0xff00ff
-        }
-      case 'interceptor':
-        // Waves 5+: Yellow/gold - intelligent, tactical, freeze specialist
-        return {
-          color: 0xccaa00,         // Dark gold for shading
-          emissiveColor: 0xffff00,  // Bright yellow for glow
-          size: 0.98,              // Slightly smaller, more agile
-          speed: 10.0,             // Fast but not extreme
-          aggression: 0.7,         // Moderate aggression (tactical)
-          maxAge: 22,              // Lives longer (more cautious)
-          canFire: false,          // Doesn't fire regular bullets
-          fireRate: 0,             // Only fires torpedos
-          bulletSpeed: 0,
-          bulletColor: 0xffff00
-        }
-    }
-  }
-
   private selectColorWaveType(type: SwarmType, pattern: FlockPattern): ColorWaveType {
     // Different swarm types prefer different color wave patterns
     // Mix of deterministic and random for variety
@@ -574,10 +756,11 @@ export class AlienFlock extends Entity {
   }
 
   private createMesh() {
+    const model = getSwarmModel(this.swarmType)
     const group = new THREE.Group()
-    const scale = this.config.size
 
-    // Main body material - MeshStandardMaterial with good lighting response
+    // Main body material - MeshStandardMaterial with good lighting response.
+    // Kept per ship on purpose: emissiveIntensity is animated per ship.
     this.material = new THREE.MeshStandardMaterial({
       color: this.config.color,
       emissive: this.config.emissiveColor,
@@ -590,137 +773,16 @@ export class AlienFlock extends Entity {
     })
 
     // Different shapes for different swarm types - Galaga style!
-    switch (this.swarmType) {
-      case 'scout':
-        // Small, dart-like shape - fast and nimble
-        const scoutBody = new THREE.Mesh(
-          new THREE.ConeGeometry(0.3 * scale, 0.6 * scale, 4),
-          this.material
-        )
-        scoutBody.rotation.z = Math.PI / 2
-        group.add(scoutBody)
-
-        // Side fins
-        const finGeo = new THREE.BoxGeometry(0.15 * scale, 0.3 * scale, 0.1 * scale)
-        const leftFin = new THREE.Mesh(finGeo, this.material)
-        leftFin.position.set(-0.25 * scale, 0, 0)
-        group.add(leftFin)
-        const rightFin = new THREE.Mesh(finGeo, this.material)
-        rightFin.position.set(0.25 * scale, 0, 0)
-        group.add(rightFin)
-        break
-
-      case 'fighter':
-        // Butterfly/bow-tie shape - wider wings
-        const fighterCore = new THREE.Mesh(
-          new THREE.SphereGeometry(0.25 * scale, 6, 6),
-          this.material
-        )
-        group.add(fighterCore)
-
-        // Large swept wings
-        const wingGeo = new THREE.BoxGeometry(0.4 * scale, 0.5 * scale, 0.15 * scale)
-        const wing1 = new THREE.Mesh(wingGeo, this.material)
-        wing1.position.set(-0.4 * scale, 0.1 * scale, 0)
-        wing1.rotation.z = Math.PI / 6
-        group.add(wing1)
-        const wing2 = new THREE.Mesh(wingGeo, this.material)
-        wing2.position.set(0.4 * scale, 0.1 * scale, 0)
-        wing2.rotation.z = -Math.PI / 6
-        group.add(wing2)
-        break
-
-      case 'assault':
-        // Larger, more aggressive hexagonal body
-        const assaultBody = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.35 * scale, 0.35 * scale, 0.5 * scale, 6),
-          this.material
-        )
-        assaultBody.rotation.z = Math.PI / 2
-        group.add(assaultBody)
-
-        // Weapon pods
-        const podGeo = new THREE.BoxGeometry(0.2 * scale, 0.4 * scale, 0.2 * scale)
-        const pod1 = new THREE.Mesh(podGeo, this.material)
-        pod1.position.set(-0.35 * scale, -0.2 * scale, 0)
-        group.add(pod1)
-        const pod2 = new THREE.Mesh(podGeo, this.material)
-        pod2.position.set(0.35 * scale, -0.2 * scale, 0)
-        group.add(pod2)
-        break
-
-      case 'elite':
-        // Large, imposing shape with multiple segments
-        const eliteCore = new THREE.Mesh(
-          new THREE.OctahedronGeometry(0.4 * scale, 0),
-          this.material
-        )
-        group.add(eliteCore)
-
-        // Multiple armor plates
-        const plateGeo = new THREE.BoxGeometry(0.3 * scale, 0.5 * scale, 0.1 * scale)
-        const plate1 = new THREE.Mesh(plateGeo, this.material)
-        plate1.position.set(-0.45 * scale, 0, 0)
-        group.add(plate1)
-        const plate2 = new THREE.Mesh(plateGeo, this.material)
-        plate2.position.set(0.45 * scale, 0, 0)
-        group.add(plate2)
-        const plate3 = new THREE.Mesh(plateGeo, this.material)
-        plate3.position.set(0, 0.45 * scale, 0)
-        group.add(plate3)
-        break
-
-      case 'interceptor':
-        // Sleek, agile diamond shape - tactical and intelligent
-        const interceptorBody = new THREE.Mesh(
-          new THREE.OctahedronGeometry(0.35 * scale, 0),
-          this.material
-        )
-        group.add(interceptorBody)
-
-        // Sensor arrays (small antennas)
-        const sensorGeo = new THREE.CylinderGeometry(0.05 * scale, 0.05 * scale, 0.3 * scale, 4)
-        const sensor1 = new THREE.Mesh(sensorGeo, this.material)
-        sensor1.position.set(-0.3 * scale, 0.25 * scale, 0)
-        sensor1.rotation.z = Math.PI / 4
-        group.add(sensor1)
-        const sensor2 = new THREE.Mesh(sensorGeo, this.material)
-        sensor2.position.set(0.3 * scale, 0.25 * scale, 0)
-        sensor2.rotation.z = -Math.PI / 4
-        group.add(sensor2)
-
-        // Tactical marker (small triangle on top)
-        const markerGeo = new THREE.ConeGeometry(0.12 * scale, 0.2 * scale, 3)
-        const marker = new THREE.Mesh(markerGeo, this.material)
-        marker.position.set(0, 0.35 * scale, 0)
-        marker.rotation.z = Math.PI
-        group.add(marker)
-        break
+    // Both batches come from the per-type cache with their transforms already
+    // baked in, so spawning a swarm builds no geometry and no extra meshes.
+    for (let i = 0; i < model.bodyGeometries.length; i++) {
+      group.add(new THREE.Mesh(model.bodyGeometries[i], this.material))
     }
 
-    // Add subtle glowing accent core for depth
-    const accentMaterial = new THREE.MeshBasicMaterial({
-      color: this.config.emissiveColor,
-      transparent: true,
-      opacity: 0.7
-    })
-    const accent = new THREE.Mesh(
-      new THREE.SphereGeometry(0.12 * scale, 8, 8), // Smaller core for subtlety
-      accentMaterial
-    )
-    group.add(accent)
-
-    // Add outer glow ring for color accent
-    const glowRingMaterial = new THREE.MeshBasicMaterial({
-      color: this.config.emissiveColor,
-      transparent: true,
-      opacity: 0.4
-    })
-    const glowRing = new THREE.Mesh(
-      new THREE.TorusGeometry(0.35 * scale, 0.08 * scale, 8, 16),
-      glowRingMaterial
-    )
-    group.add(glowRing)
+    // Subtle glowing accent core for depth + outer glow ring for color accent.
+    // Geometry and materials are shared per swarm type; neither is ever mutated.
+    group.add(new THREE.Mesh(model.accentGeometry, model.accentMaterial))
+    group.add(new THREE.Mesh(model.glowGeometry, model.glowMaterial))
 
     this.mesh = group
     this.mesh.frustumCulled = false
@@ -728,12 +790,17 @@ export class AlienFlock extends Entity {
     this.mesh.rotation.z = -Math.PI / 2
   }
 
-  private calculateFormationPosition(formationIndex: number, totalInFormation: number, deltaTime: number): { x: number; y: number } {
+  private calculateFormationPosition(deltaTime: number): { x: number; y: number } {
     // Calculate advanced Galaga-style trajectory patterns
     const t = this.trajectoryTime
     const phaseOffset = this.trajectoryPhase
-    const shipIndex = formationIndex / totalInFormation // Normalized 0-1
-    const result = { x: 0, y: 0 }
+    const shipIndex = this.shipIndex // Normalized 0-1, hoisted at spawn
+    const formationIndex = this.originalFormationIndex
+    const totalInFormation = this.originalFormationSize
+    // Reused object: caller reads .x/.y immediately, so no per-frame {x,y} allocation
+    const result = this.formationOffsetOut
+    result.x = 0
+    result.y = 0
 
     switch (this.trajectoryType) {
       case 'spiral-chain': {
@@ -755,7 +822,7 @@ export class AlienFlock extends Entity {
         
         // Add secondary rotation for extra complexity (reduced for longer chains)
         const secondaryAngle = t * 1.2 + shipIndex * Math.PI * 0.5
-        const secondaryScale = Math.min(totalInFormation / 15, 1.0) // Scale down for long chains
+        const secondaryScale = this.trajectorySecondaryScale // Scale down for long chains
         result.x += Math.cos(secondaryAngle) * 0.8 * secondaryScale
         result.y += Math.sin(secondaryAngle) * 0.8 * secondaryScale
         break
@@ -775,7 +842,7 @@ export class AlienFlock extends Entity {
         result.y = Math.cos(wavePhase * 1.3) * waveAmplitude * 0.7
         
         // Add secondary wave for more organic movement (reduced amplitude for long chains)
-        const secondaryScale = Math.min(totalInFormation / 20, 1.0)
+        const secondaryScale = this.trajectorySecondaryScale
         result.x += Math.sin(t * 3.0 + shipIndex * Math.PI) * 1.2 * secondaryScale
         result.y += Math.cos(t * 2.5 + shipIndex * Math.PI * 0.7) * 1.0 * secondaryScale
         break
@@ -836,7 +903,7 @@ export class AlienFlock extends Entity {
         result.y = Math.cos(snakePhase) * snakeAmplitude * 0.7
         
         // Add secondary undulation (scaled for chain length)
-        const secondaryScale = Math.min(totalInFormation / 18, 1.0)
+        const secondaryScale = this.trajectorySecondaryScale
         result.x += Math.sin(t * 4.0 + shipIndex * Math.PI) * 1.0 * secondaryScale
         result.y += Math.cos(t * 3.5 + shipIndex * Math.PI * 0.8) * 0.8 * secondaryScale
         break
@@ -995,9 +1062,8 @@ export class AlienFlock extends Entity {
     }
 
     // IMPORTANT: Ignore the _formationIndex and _totalInFormation parameters!
-    // Use the stored permanent values instead so positions don't shift when ships are destroyed
-    const permanentIndex = this.originalFormationIndex
-    const permanentTotal = this.originalFormationSize
+    // Positions are driven by the stored permanent values instead, so they don't
+    // shift when ships are destroyed.
 
     // Follow Bezier curve path smoothly - center point of formation
     if (this.pathCurve) {
@@ -1009,19 +1075,32 @@ export class AlienFlock extends Entity {
         this.pathProgress = 1.0
       }
 
-      // Get center position on the curve
-      const curvePosition = this.pathCurve.getPoint(this.pathProgress)
+      // Get center position on the curve (scratch target: no per-frame Vector3)
+      const curvePosition = this.pathCurve.getPoint(this.pathProgress, this.scratchCurvePoint)
       this.centerPosition.copy(curvePosition)
 
-      // Calculate velocity from curve tangent
-      const tangent = this.pathCurve.getTangent(this.pathProgress)
-      this.velocity.copy(tangent).multiplyScalar(this.speed)
+      // Velocity from the exact cubic-Bezier derivative
+      // (3(1-t)^2(P1-P0) + 6(1-t)t(P2-P1) + 3t^2(P3-P2)), which replaces the two
+      // extra getPoint() evaluations the old finite-difference tangent needed.
+      const cp = this.pathCurve
+      const mt = 1 - this.pathProgress
+      const w0 = 3 * mt * mt
+      const w1 = 6 * mt * this.pathProgress
+      const w2 = 3 * this.pathProgress * this.pathProgress
+      this.velocity
+        .set(
+          w0 * (cp.v1.x - cp.v0.x) + w1 * (cp.v2.x - cp.v1.x) + w2 * (cp.v3.x - cp.v2.x),
+          w0 * (cp.v1.y - cp.v0.y) + w1 * (cp.v2.y - cp.v1.y) + w2 * (cp.v3.y - cp.v2.y),
+          0
+        )
+        .normalize()
+        .multiplyScalar(this.speed)
 
       // Update trajectory time
       this.trajectoryTime += deltaTime
 
       // Calculate position using advanced Galaga-style trajectory patterns
-      const formationOffset = this.calculateFormationPosition(permanentIndex, permanentTotal, deltaTime)
+      const formationOffset = this.calculateFormationPosition(deltaTime)
       this.position.x = this.centerPosition.x + formationOffset.x
       this.position.y = this.centerPosition.y + formationOffset.y
     }
@@ -1039,101 +1118,15 @@ export class AlienFlock extends Entity {
     this.mesh.rotation.x = 0
     this.mesh.rotation.y = 0
 
-    // COLOR WAVE SYSTEM - creates rippling patterns through the formation
-    // Different wave types have different speeds and behaviors
-    let pulseSpeed = 10 // Base speed
-    let pulseIntensity = 0.6 // How much the glow varies (0.3 base + 0.6 range)
-    let phaseMultiplier = 1.0 // How much the phase offset affects the wave
+    // COLOR WAVE SYSTEM - creates rippling patterns through the formation.
+    // Tuning was resolved once at spawn (see COLOR_PULSE_PARAMS).
+    const pulse = Math.sin(this.age * this.colorPulse.speed + this.colorPhaseOffset * this.colorPulse.phaseMultiplier) * 0.5 + 0.5
+    this.material.emissiveIntensity = 0.3 + pulse * this.colorPulse.intensity // Dynamic range based on wave type
 
-    switch (this.colorWaveType) {
-      case 'slow-ring':
-        pulseSpeed = 4 // Very slow, meditative
-        pulseIntensity = 0.5 // Subtle
-        phaseMultiplier = 1.0
-        break
-
-      case 'fast-ring':
-        pulseSpeed = 18 // Very fast, energetic
-        pulseIntensity = 0.7 // Strong contrast
-        phaseMultiplier = 1.5 // Amplify phase differences
-        break
-
-      case 'spiral-wave':
-        pulseSpeed = 8 // Medium speed
-        pulseIntensity = 0.6 // Medium contrast
-        phaseMultiplier = 1.2 // Noticeable spiral
-        break
-
-      case 'radial-pulse':
-        pulseSpeed = 10 // Standard speed
-        pulseIntensity = 0.65 // Good contrast
-        phaseMultiplier = 1.3 // Clear radial waves
-        break
-
-      case 'chase':
-        pulseSpeed = 14 // Fast chase
-        pulseIntensity = 0.7 // High contrast for visibility
-        phaseMultiplier = 1.8 // Strong sequential effect
-        break
-
-      case 'random-flicker':
-        pulseSpeed = 20 // Chaotic, very fast
-        pulseIntensity = 0.8 // Maximum contrast
-        phaseMultiplier = 2.0 // Maximum chaos
-        break
-    }
-
-    // Calculate pulse with unique phase offset for this ship
-    const pulse = Math.sin(this.age * pulseSpeed + this.colorPhaseOffset * phaseMultiplier) * 0.5 + 0.5
-    this.material.emissiveIntensity = 0.3 + pulse * pulseIntensity // Dynamic range based on wave type
-
-    // SIZE WAVE SYSTEM - creates pulsating size effects through formation
-    // Different wave types have different speeds and behaviors
-    let sizeSpeed = 5 // Base speed
-    let sizeIntensity = 0.15 // How much the size varies (base ±15%)
-    let sizePhaseMultiplier = 1.0 // How much the phase offset affects the wave
-
-    switch (this.sizeWaveType) {
-      case 'synchronous':
-        sizeSpeed = 3 // Slow, synchronized breathing
-        sizeIntensity = 0.12 // Subtle (±12%)
-        sizePhaseMultiplier = 0 // No phase difference
-        break
-
-      case 'ripple':
-        sizeSpeed = 6 // Medium speed
-        sizeIntensity = 0.18 // Moderate (±18%)
-        sizePhaseMultiplier = 1.2 // Clear ripple effect
-        break
-
-      case 'alternating':
-        sizeSpeed = 8 // Faster
-        sizeIntensity = 0.2 // Strong (±20%)
-        sizePhaseMultiplier = 1.0 // Opposite phases
-        break
-
-      case 'cascade':
-        sizeSpeed = 10 // Fast sequential
-        sizeIntensity = 0.22 // Very strong (±22%)
-        sizePhaseMultiplier = 1.5 // Strong sequential effect
-        break
-
-      case 'chaotic':
-        sizeSpeed = 12 // Very fast, erratic
-        sizeIntensity = 0.25 // Maximum (±25%)
-        sizePhaseMultiplier = 2.0 // Maximum chaos
-        break
-
-      case 'breathing':
-        sizeSpeed = 4 // Slow, organic breathing
-        sizeIntensity = 0.15 // Moderate (±15%)
-        sizePhaseMultiplier = 0.8 // Gentle gradient
-        break
-    }
-
-    // Calculate size pulse with unique phase offset for this ship
-    const sizePulse = Math.sin(this.age * sizeSpeed + this.sizePhaseOffset * sizePhaseMultiplier) * 0.5 + 0.5
-    const sizeMultiplier = 1.0 + (sizePulse - 0.5) * sizeIntensity * 2 // Convert 0-1 to size range
+    // SIZE WAVE SYSTEM - creates pulsating size effects through formation.
+    // Tuning was resolved once at spawn (see SIZE_PULSE_PARAMS).
+    const sizePulse = Math.sin(this.age * this.sizePulse.speed + this.sizePhaseOffset * this.sizePulse.phaseMultiplier) * 0.5 + 0.5
+    const sizeMultiplier = 1.0 + (sizePulse - 0.5) * this.sizePulse.intensity * 2 // Convert 0-1 to size range
 
     // Combine with path-based pulsing for extra dynamism
     const pathPulse = Math.sin(this.pathProgress * Math.PI * 4 + this.age * 6)
@@ -1158,28 +1151,25 @@ export class AlienFlock extends Entity {
     // Reset fire timer
     this.fireTimer = 0
 
-    // Calculate direction to target
-    const direction = new THREE.Vector3()
-      .subVectors(targetPosition, this.position)
-      .normalize()
-
-    // Calculate rotation angle (bullet needs rotation format)
-    const rotation = -Math.atan2(direction.x, direction.y)
+    // Calculate rotation angle (bullet needs rotation format). atan2 needs no
+    // normalized direction, so the raw delta is enough - no Vector3 per shot.
+    const dx = targetPosition.x - this.position.x
+    const dy = targetPosition.y - this.position.y
+    const rotation = -Math.atan2(dx, dy)
 
     if (!this.bulletPool) {
       return null
     }
 
-    // Create bullet with custom speed and color
-    const bullet = this.bulletPool.acquire(
-      this.position.clone(),
+    // Create bullet with custom speed and color. Bullet.activate() copies the
+    // position, so handing it our own vector avoids a per-shot clone.
+    return this.bulletPool.acquire(
+      this.position,
       rotation,
       this.config.bulletColor,
       0, // no long range level
       this.config.bulletSpeed
     )
-
-    return bullet
   }
 
   // Fire a single torpedo from this individual ship
@@ -1205,8 +1195,7 @@ export class AlienFlock extends Entity {
       randomType = Math.random() > 0.5 ? 'fireFreeze' : 'thrustFreeze'
     } else {
       // Other types: equal probability for all types
-      const torpedoTypes: ('deadly' | 'fireFreeze' | 'thrustFreeze')[] = ['deadly', 'fireFreeze', 'thrustFreeze']
-      randomType = torpedoTypes[Math.floor(Math.random() * torpedoTypes.length)]
+      randomType = TORPEDO_TYPES[Math.floor(Math.random() * TORPEDO_TYPES.length)]
     }
 
     if (!this.torpedoPool) {
@@ -1216,7 +1205,7 @@ export class AlienFlock extends Entity {
     // Fire single torpedo from THIS ship's position
     // Use swarm's emissive color for torpedo rings
     const torpedo = this.torpedoPool.acquire(
-      this.position.clone(), // Fire from this ship's position
+      this.position, // Fire from this ship's position (Torpedo.activate copies it)
       targetPosition,
       this.config.emissiveColor, // Use swarm's color for rings!
       randomType
@@ -1239,24 +1228,24 @@ export class AlienFlock extends Entity {
 
     const avoidanceRadius = 4.0 // Distance to start avoiding asteroids
     const avoidanceStrength = 12.0 // How strongly to avoid
+    const avoidanceRadiusSq = avoidanceRadius * avoidanceRadius
 
-    let avoidanceForce = new THREE.Vector3(0, 0, 0)
+    const avoidanceForce = this.scratchAvoidanceForce.set(0, 0, 0)
 
-    // Check all nearby asteroids
-    for (const asteroidPos of asteroidPositions) {
-      const toAsteroid = new THREE.Vector3().subVectors(asteroidPos, this.position)
-      const distance = toAsteroid.length()
+    // Check all nearby asteroids (squared distance: sqrt only when in range).
+    // Indexed loop: for-of on an array can allocate an iterator object per frame.
+    for (let i = 0; i < asteroidPositions.length; i++) {
+      const toAsteroid = this.scratchToAsteroid.subVectors(asteroidPositions[i], this.position)
+      const distanceSq = toAsteroid.lengthSq()
 
       // If asteroid is within avoidance radius, calculate repulsion force
-      if (distance < avoidanceRadius && distance > 0.1) {
+      if (distanceSq < avoidanceRadiusSq && distanceSq > 0.01) {
+        const distance = Math.sqrt(distanceSq)
         // Stronger force when closer (inverse square)
         const forceMagnitude = avoidanceStrength * (1.0 - distance / avoidanceRadius) ** 2
 
-        // Direction away from asteroid
-        const awayDirection = toAsteroid.normalize().multiplyScalar(-1)
-
-        // Add to total avoidance force
-        avoidanceForce.add(awayDirection.multiplyScalar(forceMagnitude))
+        // Push away from asteroid (normalized direction, negative magnitude)
+        avoidanceForce.addScaledVector(toAsteroid.normalize(), -forceMagnitude)
       }
     }
 
@@ -1267,205 +1256,6 @@ export class AlienFlock extends Entity {
     // Also update center position slightly (loosens formation)
     this.centerPosition.x += avoidanceForce.x * deltaTime * 0.3
     this.centerPosition.y += avoidanceForce.y * deltaTime * 0.3
-  }
-
-  private updateDivePattern(deltaTime: number, targetPosition: THREE.Vector3, formationIndex: number, totalInFormation: number) {
-    // Direct, aggressive approach with tight formation
-    const direction = new THREE.Vector3()
-      .subVectors(targetPosition, this.centerPosition)
-      .normalize()
-
-    // Move center very aggressively toward target
-    this.centerPosition.x += direction.x * this.speed * deltaTime
-    this.centerPosition.y += direction.y * this.speed * deltaTime
-
-    // Minimal formation spacing (tight arrow formation)
-    const perpendicularAngle = Math.atan2(direction.y, direction.x) + Math.PI / 2
-    const formationOffset = (formationIndex - totalInFormation / 2) * 0.5 * this.amplitude
-
-    this.position.x = this.centerPosition.x + Math.cos(perpendicularAngle) * formationOffset
-    this.position.y = this.centerPosition.y + Math.sin(perpendicularAngle) * formationOffset
-
-    // Store velocity for rotation
-    this.velocity.copy(direction).multiplyScalar(this.speed)
-  }
-
-  private updateZigzagPattern(deltaTime: number, targetPosition: THREE.Vector3, formationIndex: number, totalInFormation: number) {
-    // Move toward target with sharp zigzag motion
-    const direction = new THREE.Vector3()
-      .subVectors(targetPosition, this.centerPosition)
-      .normalize()
-
-    // Base approach
-    this.centerPosition.x += direction.x * this.speed * deltaTime * this.aggression
-    this.centerPosition.y += direction.y * this.speed * deltaTime * this.aggression
-
-    // Calculate perpendicular direction for zigzag
-    const perpendicularAngle = Math.atan2(direction.y, direction.x) + Math.PI / 2
-
-    // Sharp zigzag using square wave (not sine)
-    const zigzagPhase = Math.floor(this.age * this.frequency) % 2
-    const zigzagDirection = zigzagPhase === 0 ? 1 : -1
-    const zigzagOffset = zigzagDirection * this.amplitude
-
-    // Formation spacing along zigzag line
-    const formationOffset = (formationIndex - totalInFormation / 2) * 0.6
-
-    this.position.x = this.centerPosition.x + Math.cos(perpendicularAngle) * (zigzagOffset + formationOffset)
-    this.position.y = this.centerPosition.y + Math.sin(perpendicularAngle) * (zigzagOffset + formationOffset)
-
-    // Calculate velocity for rotation
-    const prevPos = this.velocity.clone()
-    this.velocity.set(
-      this.position.x - prevPos.x,
-      this.position.y - prevPos.y,
-      0
-    )
-  }
-
-  private updateWavePattern(deltaTime: number, targetPosition: THREE.Vector3, formationIndex: number, totalInFormation: number) {
-    // Move toward target with smooth wave motion
-    const direction = new THREE.Vector3()
-      .subVectors(targetPosition, this.centerPosition)
-      .normalize()
-
-    // Base approach
-    this.centerPosition.x += direction.x * this.speed * deltaTime * this.aggression
-    this.centerPosition.y += direction.y * this.speed * deltaTime * this.aggression
-
-    // Calculate perpendicular direction for wave
-    const perpendicularAngle = Math.atan2(direction.y, direction.x) + Math.PI / 2
-
-    // Smooth sinusoidal wave
-    const waveOffset = Math.sin(this.age * this.frequency) * this.amplitude
-
-    // Formation spacing along wave
-    const formationOffset = (formationIndex - totalInFormation / 2) * 0.7
-
-    this.position.x = this.centerPosition.x + Math.cos(perpendicularAngle) * (waveOffset + formationOffset)
-    this.position.y = this.centerPosition.y + Math.sin(perpendicularAngle) * (waveOffset + formationOffset)
-
-    // Calculate velocity for rotation
-    this.velocity.copy(direction).multiplyScalar(this.speed)
-  }
-
-  private updateSpiralPattern(deltaTime: number, targetPosition: THREE.Vector3, formationIndex: number, totalInFormation: number, angleOffset: number, formationRadius: number) {
-    // Spiral immediately - no stationary phase!
-    // Gradually approach player while spinning
-    this.centerPosition.x += (targetPosition.x - this.centerPosition.x) * deltaTime * this.aggression
-    this.centerPosition.y += (targetPosition.y - this.centerPosition.y) * deltaTime * this.aggression
-
-    // Pulsating spiral radius for dynamic movement
-    let baseRadius = this.pattern === 'spiral-tight' ? 2.5 :
-                     this.pattern === 'spiral-wide' ? 4.0 : 3.0
-
-    // Pulse the spiral for interesting visual effect
-    const pulseSpeed = this.pattern === 'spiral-tight' ? 2.0 : 1.5
-    const pulseAmount = this.pattern === 'spiral-tight' ? 0.5 : 0.8
-    const spiralRadius = baseRadius + Math.sin(this.age * pulseSpeed) * pulseAmount
-
-    // Add variation per formation member
-    const radiusVariation = this.amplitude * Math.sin(formationIndex * 0.5)
-    const finalRadius = spiralRadius + radiusVariation
-
-    // Rotate continuously
-    this.rotationAngle += this.speed * deltaTime
-
-    // Position in spiral with micro-formation spacing
-    this.position.x = this.centerPosition.x +
-      Math.cos(this.rotationAngle + angleOffset) * finalRadius +
-      Math.cos(formationIndex * 2) * formationRadius * 0.5
-    this.position.y = this.centerPosition.y +
-      Math.sin(this.rotationAngle + angleOffset) * finalRadius +
-      Math.sin(formationIndex * 2) * formationRadius * 0.5
-
-    // Calculate velocity for proper rotation
-    const tangentAngle = this.rotationAngle + angleOffset + Math.PI / 2
-    this.velocity.set(
-      Math.cos(tangentAngle) * this.speed * finalRadius,
-      Math.sin(tangentAngle) * this.speed * finalRadius,
-      0
-    )
-  }
-
-  private updatePincerPattern(deltaTime: number, targetPosition: THREE.Vector3, formationIndex: number, totalInFormation: number) {
-    // Split formation - half attack from left, half from right
-    const isLeftSide = formationIndex < totalInFormation / 2
-
-    // Calculate flanking position (90 degrees to either side of player)
-    const toPlayer = new THREE.Vector3()
-      .subVectors(targetPosition, this.centerPosition)
-      .normalize()
-
-    // Perpendicular direction for flanking
-    const flankAngle = Math.atan2(toPlayer.y, toPlayer.x) + (isLeftSide ? Math.PI / 2 : -Math.PI / 2)
-    const flankDistance = 8.0 // How far to the side
-
-    // Target flanking position
-    const targetFlankPos = new THREE.Vector3(
-      targetPosition.x + Math.cos(flankAngle) * flankDistance,
-      targetPosition.y + Math.sin(flankAngle) * flankDistance,
-      0
-    )
-
-    // Move toward flanking position
-    const direction = new THREE.Vector3()
-      .subVectors(targetFlankPos, this.centerPosition)
-      .normalize()
-
-    this.centerPosition.x += direction.x * this.speed * deltaTime
-    this.centerPosition.y += direction.y * this.speed * deltaTime
-
-    // Formation spacing within each pincer arm
-    const sideIndex = isLeftSide ? formationIndex : formationIndex - totalInFormation / 2
-    const formationOffset = (sideIndex - totalInFormation / 4) * 0.8
-
-    const perpendicularAngle = flankAngle + Math.PI / 2
-    this.position.x = this.centerPosition.x + Math.cos(perpendicularAngle) * formationOffset
-    this.position.y = this.centerPosition.y + Math.sin(perpendicularAngle) * formationOffset
-
-    // Store velocity for rotation
-    this.velocity.copy(direction).multiplyScalar(this.speed)
-  }
-
-  private updateCircleStrafePattern(deltaTime: number, targetPosition: THREE.Vector3, formationIndex: number, totalInFormation: number) {
-    // Aggressively approach while orbiting - shrinking spiral toward player
-    const distanceToTarget = this.centerPosition.distanceTo(targetPosition)
-    const orbitSpeed = 1.8 // Radians per second
-
-    // Always move toward player - no fixed orbit radius
-    const toPlayer = new THREE.Vector3()
-      .subVectors(targetPosition, this.centerPosition)
-      .normalize()
-
-    // Spiral inward aggressively while orbiting
-    this.centerPosition.x += toPlayer.x * this.speed * deltaTime * this.aggression
-    this.centerPosition.y += toPlayer.y * this.speed * deltaTime * this.aggression
-
-    // Orbit around current center position as it moves inward
-    const angleToPlayer = Math.atan2(
-      this.centerPosition.y - targetPosition.y,
-      this.centerPosition.x - targetPosition.x
-    )
-
-    // Add orbital motion perpendicular to approach
-    const tangentAngle = angleToPlayer + Math.PI / 2
-    this.centerPosition.x += Math.cos(tangentAngle) * this.speed * deltaTime * 0.8
-    this.centerPosition.y += Math.sin(tangentAngle) * this.speed * deltaTime * 0.8
-
-    // Formation spacing in orbit
-    const angleOffset = (formationIndex / totalInFormation) * Math.PI * 2
-    const formationRadius = 1.0
-
-    this.position.x = this.centerPosition.x + Math.cos(angleOffset) * formationRadius
-    this.position.y = this.centerPosition.y + Math.sin(angleOffset) * formationRadius
-
-    // Velocity for rotation (combined approach + orbit)
-    this.velocity.set(
-      toPlayer.x * this.speed * this.aggression + Math.cos(tangentAngle) * this.speed * 0.8,
-      toPlayer.y * this.speed * this.aggression + Math.sin(tangentAngle) * this.speed * 0.8,
-      0
-    )
   }
 
   public shouldRemove(): boolean {
@@ -1492,6 +1282,14 @@ export class AlienFlock extends Entity {
 
   public getSwarmId(): number {
     return this.swarmId
+  }
+
+  /**
+   * Swarm type is immutable for the ship's lifetime. Callers use it to skip work
+   * that only applies to some swarms (e.g. interceptor-only asteroid avoidance).
+   */
+  public getSwarmType(): SwarmType {
+    return this.swarmType
   }
 
   public getType(): EntityType {

@@ -9,6 +9,8 @@ export class Scene {
   private cube: THREE.Mesh
   private torus: THREE.Mesh
   private icosahedron: THREE.Mesh
+  private animationFrameId: number | null = null
+  private readonly onResizeHandler: () => void
 
   constructor(container: HTMLElement) {
     // Create scene
@@ -77,8 +79,10 @@ export class Scene {
     this.controls.enableDamping = true
     this.controls.dampingFactor = 0.05
 
-    // Handle window resize
-    window.addEventListener('resize', this.onWindowResize.bind(this), false)
+    // Handle window resize (stored reference: a fresh bind() here would make
+    // the removeEventListener in destroy() a no-op)
+    this.onResizeHandler = this.onWindowResize.bind(this)
+    window.addEventListener('resize', this.onResizeHandler, false)
   }
 
   private onWindowResize() {
@@ -90,8 +94,10 @@ export class Scene {
     }
   }
 
-  public animate() {
-    requestAnimationFrame(this.animate.bind(this))
+  // Arrow property: requestAnimationFrame(this.animate.bind(this)) allocated a
+  // new bound function on every frame.
+  public animate = (): void => {
+    this.animationFrameId = requestAnimationFrame(this.animate)
 
     // Update controls
     this.controls.update()
@@ -115,25 +121,33 @@ export class Scene {
   }
 
   public destroy() {
-    window.removeEventListener('resize', this.onWindowResize.bind(this))
-    
+    // Stop the loop first: otherwise it keeps rendering disposed objects.
+    if (this.animationFrameId !== null) {
+      cancelAnimationFrame(this.animationFrameId)
+      this.animationFrameId = null
+    }
+
+    window.removeEventListener('resize', this.onResizeHandler)
+
     // Dispose of controls
     this.controls.dispose()
     
-    // Clean up Three.js objects
+    // Clean up Three.js objects (Mesh/Points/Line all expose geometry + material;
+    // materials can be arrays)
     this.scene.traverse((object) => {
-      if (object instanceof THREE.Mesh) {
-        object.geometry.dispose()
-        if (object.material instanceof THREE.Material) {
-          object.material.dispose()
-        }
+      const renderable = object as THREE.Mesh
+      if (renderable.geometry) renderable.geometry.dispose()
+      const material = renderable.material
+      if (Array.isArray(material)) {
+        material.forEach((entry) => entry.dispose())
+      } else if (material) {
+        material.dispose()
       }
     })
     
     this.renderer.dispose()
     
-    if (this.renderer.domElement.parentElement) {
-      this.renderer.domElement.parentElement.removeChild(this.renderer.domElement)
-    }
+    const canvas = this.renderer.domElement
+    canvas.parentElement?.removeChild(canvas)
   }
 }

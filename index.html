@@ -15,6 +15,7 @@
       <div id="welcome-screen">
         <div class="welcome-content">
           <h1 class="welcome-title">BLASTEROIDS</h1>
+          <p class="welcome-pilot" id="welcome-pilot"></p>
           <p class="welcome-subtitle">CLICK TO START</p>
         </div>
         <div class="welcome-controls">
@@ -33,6 +34,15 @@
         </div>
       </div>
       <div id="scene-container" style="width: 100vw; height: 100vh;"></div>
+      <div id="hof-screen" class="full-screen">
+        <div class="hof-full-content">
+          <div class="hof-deco-line"></div>
+          <h2 class="hof-full-title">HALL OF FAME</h2>
+          <p class="hof-subtitle">TOP SCORERS</p>
+          <table class="hof-full-table"><tbody></tbody></table>
+          <div class="hof-deco-line"></div>
+        </div>
+      </div>
       <div id="highscore-name-overlay" class="highscore-overlay" style="display: none;">
         <div class="highscore-dialog">
           <h2 class="highscore-title">HIGH SCORE</h2>
@@ -129,6 +139,72 @@
       }
       .highscore-btn.cancel:hover {
         background: rgba(100, 120, 140, 0.15);
+      }
+      /* HOF full-screen — Blasteroids arcade style */
+      #hof-screen {
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 100vw;
+        height: 100vh;
+        background: radial-gradient(ellipse at center, rgba(0, 0, 34, 0.97) 0%, rgba(0, 0, 17, 0.99) 100%);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        z-index: 1100;
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 0.6s ease-in-out;
+      }
+      #hof-screen.visible {
+        opacity: 1;
+      }
+      .hof-full-content {
+        text-align: center;
+        padding: clamp(20px, 4vh, 60px) clamp(30px, 8vw, 120px);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+      }
+      .hof-deco-line {
+        width: clamp(200px, 50vw, 600px);
+        height: 2px;
+        background: linear-gradient(90deg, transparent, #ffd700, rgba(255,215,0,0.8), #ffd700, transparent);
+        margin: clamp(8px, 1.5vh, 20px) 0;
+        box-shadow: 0 0 8px rgba(255, 215, 0, 0.4), 0 0 16px rgba(255, 215, 0, 0.2);
+      }
+      .hof-full-title {
+        font-family: 'Orbitron', sans-serif;
+        font-size: clamp(32px, 8vw, 72px);
+        font-weight: 900;
+        color: #ffd700;
+        text-shadow:
+          0 0 10px rgba(255, 215, 0, 0.9),
+          0 0 30px rgba(255, 215, 0, 0.7),
+          0 0 60px rgba(255, 215, 0, 0.5),
+          0 0 100px rgba(255, 215, 0, 0.3);
+        margin: 0;
+        letter-spacing: 0.12em;
+      }
+      .hof-subtitle {
+        font-family: 'Orbitron', sans-serif;
+        font-size: clamp(14px, 3vw, 28px);
+        color: #ffaa00;
+        text-shadow: 0 0 10px rgba(255, 170, 0, 0.6), 0 0 20px rgba(255, 170, 0, 0.3);
+        margin: clamp(4px, 1vh, 12px) 0 clamp(16px, 3vh, 40px) 0;
+        letter-spacing: 0.3em;
+      }
+      .hof-full-table {
+        font-family: 'Orbitron', sans-serif;
+        font-size: clamp(13px, 2.5vw, 22px);
+        border-collapse: collapse;
+        width: clamp(280px, 55vw, 650px);
+      }
+      .hof-full-table tr {
+        border-bottom: 1px solid rgba(255, 215, 0, 0.1);
+      }
+      .hof-full-table tr:last-child {
+        border-bottom: none;
       }
     </style>
     <script type="module" src="/src/main.ts"></script>

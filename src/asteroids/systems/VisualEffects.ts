@@ -7,17 +7,73 @@ import type { CameraController } from './CameraController'
 import type { HUD } from '../ui/HUD'
 import type { LocalizationManager } from '../../systems/LocalizationManager'
 
+// The whole starfield (all four parallax layers) is one Points object with one
+// draw call. Per-layer drift and rotation used to be applied by moving/rotating
+// four separate Points objects; they are reconstructed here per vertex from
+// aSpeed, so the layers keep their exact original motion. The CPU only writes
+// three scalars and one vec2 per frame.
+const STARFIELD_VERTEX_SHADER = /* glsl */ `
+  uniform float uTime;      // twinkle clock (seconds, wall clock like before)
+  uniform float uSpinTime;  // accumulated rotation time (seconds)
+  uniform vec2 uParallax;   // accumulated drift for speed == 1
+  uniform float uTwinkle;   // 0 until the first update (flat 0.8, old initial opacity)
+
+  attribute vec3 aColor;
+  attribute float aSize;
+  attribute float aSpeed;
+  attribute float aPhase;
+
+  varying vec3 vColor;
+  varying float vAlpha;
+
+  void main() {
+    float angle = 0.05 * uSpinTime * aSpeed;
+    float c = cos(angle);
+    float s = sin(angle);
+    vec2 p = vec2(c * position.x - s * position.y, s * position.x + c * position.y)
+           + uParallax * aSpeed;
+
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(p, position.z, 1.0);
+    gl_PointSize = aSize;
+
+    float twinkle = sin(uTime * 3.0 + aPhase) * 0.5 + 0.5;
+    vAlpha = mix(0.8, 0.5 + twinkle * 0.4, uTwinkle);
+    vColor = aColor;
+  }
+`
+
+// ShaderMaterial does not run three's tone mapping / output colour space for us;
+// including these chunks keeps the star colours identical to the old
+// PointsMaterial under the renderer's ACES tone mapping.
+const STARFIELD_FRAGMENT_SHADER = /* glsl */ `
+  varying vec3 vColor;
+  varying float vAlpha;
+
+  void main() {
+    gl_FragColor = vec4(vColor, vAlpha);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+  }
+`
+
 /**
  * Manages visual effects: starfield parallax, screen flashes, and dynamic lighting.
  */
 export class VisualEffects {
-  private starLayers: THREE.Points[] = []
-  private starMaterials: THREE.PointsMaterial[] = []
+  private starfield: THREE.Points | null = null
+  private starMaterial: THREE.ShaderMaterial | null = null
+  private starUniforms!: {
+    uTime: { value: number }
+    uSpinTime: { value: number }
+    uParallax: { value: THREE.Vector2 }
+    uTwinkle: { value: number }
+  }
   private flashOverlay!: THREE.Mesh
   private flashOverlayMaterial!: THREE.MeshBasicMaterial
   private flashActive: boolean = false
   private flashStartTime: number = 0
   private flashDuration: number = 0
+  private flashMaxOpacity: number = 0
 
   // References to Game.ts objects needed for visual effects
   private sceneRef!: THREE.Scene
@@ -84,59 +140,93 @@ export class VisualEffects {
       { count: 400, size: 1.5, speed: 1.5, color: 0xffffcc, depth: -1 },
     ]
 
-    layerConfigs.forEach((config) => {
-      const geometry = new THREE.BufferGeometry()
-      const positions: number[] = []
-      const sizes: number[] = []
+    let totalStars = 0
+    for (let i = 0; i < layerConfigs.length; i++) totalStars += layerConfigs[i].count
+
+    const positions = new Float32Array(totalStars * 3)
+    const colors = new Float32Array(totalStars * 3)
+    const sizes = new Float32Array(totalStars)
+    const speeds = new Float32Array(totalStars)
+    const phases = new Float32Array(totalStars)
+
+    // Keep the random draw order of the old per-layer loop (including the one
+    // draw per layer for its twinkle phase) so star placement is unchanged.
+    const color = new THREE.Color()
+    let index = 0
+    for (let layer = 0; layer < layerConfigs.length; layer++) {
+      const config = layerConfigs[layer]
+      color.setHex(config.color) // converted to the renderer's working colour space
+      const layerStart = index
 
       for (let i = 0; i < config.count; i++) {
-        positions.push(
-          THREE.MathUtils.randFloatSpread(200),
-          THREE.MathUtils.randFloatSpread(200),
-          config.depth + THREE.MathUtils.randFloatSpread(0.5)
-        )
-        sizes.push(config.size * (0.5 + Math.random() * 0.5))
+        const p = index * 3
+        positions[p] = THREE.MathUtils.randFloatSpread(200)
+        positions[p + 1] = THREE.MathUtils.randFloatSpread(200)
+        positions[p + 2] = config.depth + THREE.MathUtils.randFloatSpread(0.5)
+        colors[p] = color.r
+        colors[p + 1] = color.g
+        colors[p + 2] = color.b
+        // The old size attribute was ignored by PointsMaterial; using it now
+        // gives each star a slightly different size at the same layer average.
+        sizes[index] = config.size * (0.85 + Math.random() * 0.3)
+        speeds[index] = config.speed
+        index++
       }
 
-      geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
-      geometry.setAttribute('size', new THREE.Float32BufferAttribute(sizes, 1))
+      const layerPhase = Math.random() * Math.PI * 2
+      for (let i = layerStart; i < index; i++) {
+        // Golden-ratio offset: stars of a layer twinkle out of phase instead of
+        // pulsing as one sheet, while the layer keeps its old phase.
+        phases[i] = layerPhase + ((i * 0.6180339887498949) % 1) * 0.8 - 0.4
+      }
+    }
 
-      const material = new THREE.PointsMaterial({
-        color: config.color,
-        size: config.size,
-        sizeAttenuation: true,
-        transparent: true,
-        opacity: 0.8,
-        vertexColors: false,
-        depthWrite: false,
-      })
+    const geometry = new THREE.BufferGeometry()
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+    geometry.setAttribute('aColor', new THREE.BufferAttribute(colors, 3))
+    geometry.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1))
+    geometry.setAttribute('aSpeed', new THREE.BufferAttribute(speeds, 1))
+    geometry.setAttribute('aPhase', new THREE.BufferAttribute(phases, 1))
 
-      const stars = new THREE.Points(geometry, material)
-      stars.userData.speed = config.speed
-      stars.userData.twinkleOffset = Math.random() * Math.PI * 2
-      this.starLayers.push(stars)
-      this.starMaterials.push(material)
-      this.sceneRef.add(stars)
+    this.starUniforms = {
+      uTime: { value: 0 },
+      uSpinTime: { value: 0 },
+      uParallax: { value: new THREE.Vector2() },
+      uTwinkle: { value: 0 },
+    }
+
+    this.starMaterial = new THREE.ShaderMaterial({
+      uniforms: this.starUniforms,
+      vertexShader: STARFIELD_VERTEX_SHADER,
+      fragmentShader: STARFIELD_FRAGMENT_SHADER,
+      transparent: true,
+      depthWrite: false,
+      depthTest: false,
     })
+
+    const stars = new THREE.Points(geometry, this.starMaterial)
+    // The object itself never moves: all motion happens in the vertex shader.
+    stars.matrixAutoUpdate = false
+    this.starfield = stars
+    this.sceneRef.add(stars)
   }
 
   /** Update starfield parallax and twinkling each frame. */
   public updateStarfield(deltaTime: number): void {
-    const time = performance.now() / 1000
+    if (!this.starMaterial) return
+
+    const uniforms = this.starUniforms
     const shipVelocity = this.shipRef.getVelocity()
 
-    this.starLayers.forEach((starLayer, index) => {
-      const material = this.starMaterials[index]
-      const speed = starLayer.userData.speed as number
-      const twinkleOffset = starLayer.userData.twinkleOffset as number
-
-      starLayer.position.x -= shipVelocity.x * deltaTime * speed * 0.15
-      starLayer.position.y -= shipVelocity.y * deltaTime * speed * 0.15
-      starLayer.rotation.z += deltaTime * 0.05 * speed
-
-      const twinkle = Math.sin(time * 3 + twinkleOffset) * 0.5 + 0.5
-      material.opacity = 0.5 + twinkle * 0.4
-    })
+    // Old code moved each layer by -velocity * dt * 0.15 * speed; accumulate the
+    // speed-1 drift and let the shader scale it per star.
+    const parallax = uniforms.uParallax.value
+    parallax.x -= shipVelocity.x * deltaTime * 0.15
+    parallax.y -= shipVelocity.y * deltaTime * 0.15
+    uniforms.uSpinTime.value += deltaTime
+    uniforms.uTime.value = performance.now() / 1000
+    // Switch the field from the flat initial 0.8 opacity to twinkling.
+    uniforms.uTwinkle.value = 1
   }
 
   // ── Screen flash ───────────────────────────────────────────────
@@ -149,6 +239,7 @@ export class VisualEffects {
     this.flashActive = true
     this.flashStartTime = performance.now()
     this.flashDuration = duration * 1000
+    this.flashMaxOpacity = maxOpacity
   }
 
   /** Call each frame to fade out the flash overlay. Returns true while active. */
@@ -165,9 +256,9 @@ export class VisualEffects {
       return false
     }
 
-    // Fade out: opacity goes from maxOpacity to 0
-    const currentMax = this.flashOverlayMaterial.opacity
-    this.flashOverlayMaterial.opacity = currentMax * (1 - progress)
+    // Fade out: opacity goes from maxOpacity to 0 (frame-rate independent,
+    // instead of compounding a per-frame multiplier)
+    this.flashOverlayMaterial.opacity = this.flashMaxOpacity * (1 - progress)
     return true
   }
 
@@ -204,5 +295,25 @@ export class VisualEffects {
       '#ffd700',
       2.0
     )
+  }
+
+  // ── Teardown ───────────────────────────────────────────────────
+
+  /**
+   * Release the starfield and flash overlay GPU resources.
+   * Game.destroy() must call this: its scene sweep only disposes THREE.Mesh
+   * objects, so the Points geometry/material would otherwise leak.
+   */
+  public dispose(): void {
+    if (this.starfield) {
+      this.sceneRef.remove(this.starfield)
+      this.starfield.geometry.dispose()
+      this.starMaterial?.dispose()
+      this.starfield = null
+      this.starMaterial = null
+    }
+    this.sceneRef.remove(this.flashOverlay)
+    this.flashOverlay.geometry.dispose()
+    this.flashOverlayMaterial.dispose()
   }
 }

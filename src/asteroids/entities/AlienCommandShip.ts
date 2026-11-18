@@ -10,6 +10,9 @@ export const BossPhase = {
 
 export type BossPhase = typeof BossPhase[keyof typeof BossPhase]
 
+// Shared empty result: most frames the boss fires nothing, so avoid a fresh array per frame
+const NO_BULLETS: Bullet[] = []
+
 export class AlienCommandShip extends Entity {
   private wave: number
   private maxHealth: number
@@ -45,7 +48,16 @@ export class AlienCommandShip extends Entity {
   // Visual and effects
   private material!: THREE.MeshPhongMaterial
   private damageFlashTime: number = 0
+  // -1 = unknown/unset, 0 = normal glow, 1 = damage flash. Guards the emissive
+  // setHex() calls below (each one runs a sRGB->linear conversion per channel).
+  private emissiveState: number = -1
   private playerPosition: THREE.Vector3 = new THREE.Vector3()
+  // Reusable per-frame scratch (update() runs every frame)
+  private readonly scratchDirection: THREE.Vector3 = new THREE.Vector3()
+  // Reusable per-burst scratch (firing happens up to once per shootCooldown)
+  private readonly scratchToPlayer: THREE.Vector3 = new THREE.Vector3()
+  private readonly scratchBulletPosition: THREE.Vector3 = new THREE.Vector3()
+  private readonly scratchSwarmPosition: THREE.Vector3 = new THREE.Vector3()
   
   // Callback for summoning swarms
   private onSummonSwarm?: (position: THREE.Vector3) => void
@@ -258,22 +270,16 @@ export class AlienCommandShip extends Entity {
     
     
     
-    // === LAYER 9: Retro style point lights ===
-    const lights: THREE.PointLight[] = []
-    // Classic arcade colors: green, orange, yellow
-    const lightColors = [0x00ff00, 0xff6600, 0xffff00]
-    for (let i = 0; i < 3; i++) {
-      const angle = (i * Math.PI * 2) / 3
-      const light = new THREE.PointLight(lightColors[i], 1.5, 7)
-      light.position.set(
-        Math.cos(angle) * (0.5 * scale),
-        0.1 * scale,
-        Math.sin(angle) * (0.5 * scale)
-      )
-      group.add(light)
-      lights.push(light)
-    }
-    group.userData.lights = lights
+    // NOTE: this boss used to carry three PointLights (green/orange/yellow, intensity
+    // 1.5-3, range 7) orbiting the hull. Every light added or removed at runtime changes
+    // Three.js's light-count signature, which invalidates the program cache and
+    // recompiles EVERY material on screen - spawning the boss alone cost 3 lights plus a
+    // multi-hundred-ms stall on the first frame, every time a boss appeared. The glow is
+    // now emissive-only (see the per-part emissive pulses in updateVisuals), so the light
+    // count stays constant for the whole session.
+    // Lost on purpose: the boss no longer throws a moving green/orange pool of light onto
+    // rocks flying past it - correctness (no hitch) beats that local lighting.
+    // DO NOT re-add a light here without also making the light count constant.
     
     // Store material references
     this.material = hullMaterial
@@ -362,23 +368,21 @@ export class AlienCommandShip extends Entity {
     this.damageFlashTime = Math.max(0, this.damageFlashTime - deltaTime)
     this.shieldPulseTime += deltaTime
     
-    // Update phase based on health
-    this.updatePhase()
+    // Phase is health-derived, and health only changes in takeDamage(), which already
+    // calls updatePhase() - so it no longer runs on every frame.
     
     // Movement - slowly move towards target
     if (this.changeDirectionTime >= this.directionDuration) {
       this.pickNewTarget()
     }
     
-    const direction = new THREE.Vector3()
-      .subVectors(this.targetPosition, this.position)
-      .normalize()
+    const direction = this.scratchDirection.subVectors(this.targetPosition, this.position).normalize()
     
-    this.velocity.add(direction.multiplyScalar(this.speed * deltaTime))
+    this.velocity.addScaledVector(direction, this.speed * deltaTime)
     this.velocity.multiplyScalar(0.95) // Damping
     
     // Apply velocity
-    this.position.add(this.velocity.clone().multiplyScalar(deltaTime))
+    this.position.addScaledVector(this.velocity, deltaTime)
     
     // Keep boss within playfield bounds (with margin)
     const margin = 5
@@ -402,7 +406,7 @@ export class AlienCommandShip extends Entity {
     }
     
     // Rotate to face movement direction
-    if (this.velocity.length() > 0.1) {
+    if (this.velocity.lengthSq() > 0.01) {
       const targetRotation = Math.atan2(-this.velocity.x, this.velocity.y)
       const rotationDiff = targetRotation - this.rotation
       
@@ -439,38 +443,33 @@ export class AlienCommandShip extends Entity {
     }
     
     // Shooting - fire bursts from active weapon ports
-    const bullets: Bullet[] = []
+    let bullets: Bullet[] = NO_BULLETS
     const timeSinceLastShot = currentTime - this.lastShotTime
     
     if (timeSinceLastShot >= this.shootCooldown) {
-      // Calculate direction to player with some inaccuracy
-      const toPlayer = new THREE.Vector3()
-        .subVectors(playerPosition, this.position)
-        .normalize()
+      // Only allocate a result array on frames where the boss actually fires
+      bullets = []
+      // Calculate direction to player with some inaccuracy (reused scratch vector)
+      const toPlayer = this.scratchToPlayer.subVectors(playerPosition, this.position).normalize()
+      const bulletPosition = this.scratchBulletPosition
       
       // Fire from active weapon ports
       for (let i = 0; i < this.weaponPorts; i++) {
-        const angle = (i * Math.PI * 2) / this.weaponPorts
-        const portOffset = new THREE.Vector3(
-          Math.cos(angle + this.rotation) * (0.9 * 3.0),
-          Math.sin(angle + this.rotation) * (0.9 * 3.0),
-          0
-        )
+        const angle = (i * Math.PI * 2) / this.weaponPorts + this.rotation
+        // Port offset (0.9 * 3.0 world units out from the boss centre)
+        const portOffsetX = Math.cos(angle) * 2.7
+        const portOffsetY = Math.sin(angle) * 2.7
         
         // Calculate shooting direction with spread
         const spread = 0.2 // Spread angle for each port
         const randomAngle = (Math.random() - 0.5) * spread
-        const shootDirection = toPlayer.clone()
         const cos = Math.cos(randomAngle)
         const sin = Math.sin(randomAngle)
-        const rotatedDirection = new THREE.Vector3(
-          shootDirection.x * cos - shootDirection.y * sin,
-          shootDirection.x * sin + shootDirection.y * cos,
-          0
-        )
+        const rotatedX = toPlayer.x * cos - toPlayer.y * sin
+        const rotatedY = toPlayer.x * sin + toPlayer.y * cos
         
-        const bulletRotation = Math.atan2(-rotatedDirection.x, rotatedDirection.y)
-        const bulletPosition = this.position.clone().add(portOffset)
+        const bulletRotation = Math.atan2(-rotatedX, rotatedY)
+        bulletPosition.set(this.position.x + portOffsetX, this.position.y + portOffsetY, 0)
         
         if (this.bulletPool) {
           const bullet = this.bulletPool.acquire(bulletPosition, bulletRotation, 0xff0000, 0, 8)
@@ -488,12 +487,14 @@ export class AlienCommandShip extends Entity {
       for (let i = 0; i < this.swarmsToSummon; i++) {
         const angle = (i * Math.PI * 2) / this.swarmsToSummon
         const distance = 8 + Math.random() * 4
-        const swarmPosition = new THREE.Vector3(
+        // Reused scratch: the summon callback reads x/y synchronously and copies them
+        // into each new ship's spawn position, so it must not retain the reference.
+        this.scratchSwarmPosition.set(
           this.position.x + Math.cos(angle) * distance,
           this.position.y + Math.sin(angle) * distance,
           0
         )
-        this.onSummonSwarm(swarmPosition)
+        this.onSummonSwarm(this.scratchSwarmPosition)
       }
       this.lastSwarmSummonTime = currentTime
     }
@@ -505,16 +506,26 @@ export class AlienCommandShip extends Entity {
   }
 
   private updateVisuals(currentTime: number, deltaTime: number) {
+    // The three orbiting PointLights this boss used to carry were its only "external"
+    // illumination, so every Phong part below has its emissive baseline raised by
+    // roughly the amount those lights used to add. This keeps the arcade-boss glow
+    // without a single runtime light (constant light count => no program recompiles).
     // === Main hull - classic green glow, flash red when damaged ===
     const bodyPulse = Math.sin(currentTime * 2) * 0.15 + 0.85
     if (this.damageFlashTime > 0) {
-      this.material.emissive.setHex(0xff0000)
+      if (this.emissiveState !== 1) {
+        this.emissiveState = 1
+        this.material.emissive.setHex(0xff0000)
+      }
       this.material.emissiveIntensity = 1.0
     } else {
       // Classic green glow, intensity based on health
-      this.material.emissive.setHex(0x00cc00)
+      if (this.emissiveState !== 0) {
+        this.emissiveState = 0
+        this.material.emissive.setHex(0x00cc00)
+      }
       const healthRatio = this.currentHealth / this.maxHealth
-      this.material.emissiveIntensity = (0.4 + bodyPulse * 0.4) * healthRatio
+      this.material.emissiveIntensity = (0.52 + bodyPulse * 0.42) * healthRatio
     }
     
     // === Core (yellow center) - pulsates like classic boss core ===
@@ -523,55 +534,57 @@ export class AlienCommandShip extends Entity {
       const corePulse = Math.sin(currentTime * 3 + this.phase) * 0.3 + 0.7
       const coreMaterial = this.mesh.userData.coreMaterial
       if (coreMaterial) {
-        coreMaterial.emissiveIntensity = 0.6 + corePulse * 0.4
+        coreMaterial.emissiveIntensity = 0.72 + corePulse * 0.42
         // Subtle rotation like old arcade bosses
         core.rotation.y += deltaTime * 0.8
       }
     }
     
     // === Antennae - subtle pulse ===
-    const antennae = this.mesh.userData.antennae
+    const antennae = this.mesh.userData.antennae as THREE.Mesh[] | undefined
     if (antennae) {
-      antennae.forEach((antenna: THREE.Mesh, index: number) => {
+      for (let index = 0; index < antennae.length; index++) {
         const pulse = Math.sin(currentTime * 2.5 + index * Math.PI) * 0.15 + 0.85
-        const material = antenna.material as THREE.MeshPhongMaterial
-        material.emissiveIntensity = 0.5 + pulse * 0.3
-      })
+        const material = antennae[index].material as THREE.MeshPhongMaterial
+        material.emissiveIntensity = 0.62 + pulse * 0.32
+      }
     }
     
     // === Eyes - blink effect like classic bosses ===
-    const eyes = this.mesh.userData.eyes
+    const eyes = this.mesh.userData.eyes as THREE.Mesh[] | undefined
     if (eyes) {
       const blinkPulse = Math.sin(currentTime * 4) * 0.3 + 0.7
-      eyes.forEach((eye: THREE.Mesh) => {
+      const blinkScale = 1.0 + Math.sin(currentTime * 4) * 0.1
+      for (let index = 0; index < eyes.length; index++) {
+        const eye = eyes[index]
         const material = eye.material as THREE.MeshPhongMaterial
-        material.emissiveIntensity = 0.7 + blinkPulse * 0.3
+        material.emissiveIntensity = 0.82 + blinkPulse * 0.32
         // Subtle scale pulse for "blinking"
-        const scale = 1.0 + Math.sin(currentTime * 4) * 0.1
-        eye.scale.set(scale, scale, scale)
-      })
+        eye.scale.set(blinkScale, blinkScale, blinkScale)
+      }
     }
     
     // === Wings - subtle movement ===
-    const wings = this.mesh.userData.wings
+    const wings = this.mesh.userData.wings as THREE.Mesh[] | undefined
     if (wings) {
-      wings.forEach((wing: THREE.Mesh, index: number) => {
+      for (let index = 0; index < wings.length; index++) {
         const pulse = Math.sin(currentTime * 2 + index * Math.PI) * 0.1 + 0.9
-        const material = wing.material as THREE.MeshPhongMaterial
-        material.emissiveIntensity = 0.4 + pulse * 0.3
-      })
+        const material = wings[index].material as THREE.MeshPhongMaterial
+        material.emissiveIntensity = 0.52 + pulse * 0.32
+      }
     }
     
     // === Legs - subtle pulse ===
-    const legs = this.mesh.userData.legs
+    const legs = this.mesh.userData.legs as THREE.Mesh[] | undefined
     if (legs) {
-      legs.forEach((leg: THREE.Mesh, index: number) => {
+      const legMaterials = this.mesh.userData.legMaterials as THREE.MeshPhongMaterial[] | undefined
+      for (let index = 0; index < legs.length; index++) {
         const pulse = Math.sin(currentTime * 3 + index * Math.PI) * 0.2 + 0.8
-        const material = this.mesh.userData.legMaterials[index]
+        const material = legMaterials?.[index]
         if (material) {
-          material.emissiveIntensity = 0.5 + pulse * 0.3
+          material.emissiveIntensity = 0.62 + pulse * 0.32
         }
-      })
+      }
     }
     
     // === Rim - rotating glow ===
@@ -584,9 +597,10 @@ export class AlienCommandShip extends Entity {
     }
     
     // === Weapon ports - only show active ports based on phase ===
-    const ports = this.mesh.userData.ports
+    const ports = this.mesh.userData.ports as THREE.Mesh[] | undefined
     if (ports) {
-      ports.forEach((port: THREE.Mesh, index: number) => {
+      for (let index = 0; index < ports.length; index++) {
+        const port = ports[index]
         const isActive = index < this.weaponPorts
         port.visible = isActive
         
@@ -597,17 +611,11 @@ export class AlienCommandShip extends Entity {
           const scale = 1.0 + portPulse * 0.4
           port.scale.set(scale, scale, scale)
         }
-      })
+      }
     }
     
-    // === Point lights - classic arcade style pulsing ===
-    const lights = this.mesh.userData.lights
-    if (lights) {
-      lights.forEach((light: THREE.PointLight, index: number) => {
-        const lightPulse = Math.sin(currentTime * (2 + index * 0.5) + index * Math.PI / 3) * 0.5 + 0.5
-        light.intensity = 1.5 + lightPulse * 1.5
-      })
-    }
+    // (The three per-boss PointLights were removed: see createMesh. Their pulse is
+    // folded into the emissive pulses above, so nothing is left to animate here.)
   }
 
   public takeDamage(): boolean {

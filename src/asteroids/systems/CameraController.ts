@@ -15,9 +15,12 @@ export class CameraController {
   private currentShake: THREE.Vector3
 
   // Shake system
+  // Plain numbers instead of a ShakeConfig reference: addShake used to spread
+  // the preset into a second object for every impact/explosion.
   private shakes: Array<{
-    type: ShakeType
-    config: ShakeConfig
+    intensity: number
+    duration: number
+    frequency: number
     elapsed: number
   }> = []
 
@@ -60,12 +63,12 @@ export class CameraController {
    * @param intensityMultiplier - Optional multiplier for intensity (default 1.0)
    */
   public addShake(type: ShakeType, intensityMultiplier: number = 1.0): void {
-    const config = { ...this.shakePresets[type] }
-    config.intensity *= intensityMultiplier
+    const preset = this.shakePresets[type]
 
     this.shakes.push({
-      type,
-      config,
+      intensity: preset.intensity * intensityMultiplier,
+      duration: preset.duration,
+      frequency: preset.frequency,
       elapsed: 0
     })
   }
@@ -107,13 +110,14 @@ export class CameraController {
       return
     }
 
-    // Calculate look-ahead based on velocity
-    const lookAhead = velocity.clone().multiplyScalar(this.lookAheadFactor)
+    // Calculate look-ahead based on velocity (scalars: no Vector3 clone per frame)
+    const lookAheadX = velocity.x * this.lookAheadFactor
+    const lookAheadY = velocity.y * this.lookAheadFactor
 
     // Set target position to follow ship with look-ahead
     this.targetPosition.set(
-      position.x + lookAhead.x,
-      position.y + lookAhead.y,
+      position.x + lookAheadX,
+      position.y + lookAheadY,
       this.originalPosition.z
     )
 
@@ -196,43 +200,27 @@ export class CameraController {
   private updateShakes(deltaTime: number): void {
     this.currentShake.set(0, 0, 0)
 
-    // Update and accumulate all active shakes
+    // Update and accumulate all active shakes (accumulated in place: no Vector3 per shake)
     for (let i = this.shakes.length - 1; i >= 0; i--) {
       const shake = this.shakes[i]
       shake.elapsed += deltaTime
 
       // Remove expired shakes
-      if (shake.elapsed >= shake.config.duration) {
+      if (shake.elapsed >= shake.duration) {
         this.shakes.splice(i, 1)
         continue
       }
 
-      // Calculate shake offset with falloff
-      const shakeOffset = this.calculateShakeOffset(shake)
-      this.currentShake.add(shakeOffset)
+      const progress = shake.elapsed / shake.duration
+
+      // Quadratic falloff (starts strong, ends gentle)
+      const falloff = 1 - progress * progress
+
+      // Sine wave for smooth oscillation
+      const angle = shake.elapsed * shake.frequency
+      this.currentShake.x += Math.sin(angle) * shake.intensity * falloff
+      this.currentShake.y += Math.cos(angle * 1.3) * shake.intensity * falloff // Different frequency for Y
     }
-  }
-
-  /**
-   * Calculate shake offset using sine wave and quadratic falloff
-   */
-  private calculateShakeOffset(shake: {
-    type: ShakeType
-    config: ShakeConfig
-    elapsed: number
-  }): THREE.Vector3 {
-    const { config, elapsed } = shake
-    const progress = elapsed / config.duration
-
-    // Quadratic falloff (starts strong, ends gentle)
-    const falloff = 1 - Math.pow(progress, 2)
-
-    // Sine wave for smooth oscillation
-    const angle = elapsed * config.frequency
-    const offsetX = Math.sin(angle) * config.intensity * falloff
-    const offsetY = Math.cos(angle * 1.3) * config.intensity * falloff // Different frequency for Y
-
-    return new THREE.Vector3(offsetX, offsetY, 0)
   }
 
   /**

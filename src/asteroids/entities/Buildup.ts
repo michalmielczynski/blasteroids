@@ -80,23 +80,25 @@ export class Buildup extends Entity {
     this.age += deltaTime
 
     // Apply magnetic attraction if ship is nearby
+    // (squared-distance early-out + one sqrt; no per-frame Vector3 temporaries)
     if (shipPosition) {
-      const distanceToShip = this.position.distanceTo(shipPosition)
+      const dx = shipPosition.x - this.position.x
+      const dy = shipPosition.y - this.position.y
+      const dz = shipPosition.z - this.position.z
+      const distSq = dx * dx + dy * dy + dz * dz
+      const radiusSq = this.attractionRadius * this.attractionRadius
 
-      if (distanceToShip < this.attractionRadius) {
+      if (distSq < radiusSq) {
         this.isBeingAttracted = true
+        const distanceToShip = Math.sqrt(distSq)
 
         // Strong cubic falloff for dramatic attraction
         const pullStrength = Math.pow(1 - distanceToShip / this.attractionRadius, 3)
         const pullSpeed = 25.0 * pullStrength
 
-        // Direction toward ship
-        const direction = new THREE.Vector3()
-          .subVectors(shipPosition, this.position)
-          .normalize()
-
-        // Override velocity with attraction
-        this.velocity.copy(direction).multiplyScalar(pullSpeed)
+        // Direction toward ship, scaled in one pass (same result as normalize + multiply)
+        const inv = distanceToShip > 1e-6 ? pullSpeed / distanceToShip : 0
+        this.velocity.set(dx * inv, dy * inv, dz * inv)
       } else {
         this.isBeingAttracted = false
       }
@@ -141,8 +143,7 @@ export class Buildup extends Entity {
     // Apply a fraction of the pusher's velocity to this buildup
     // Only apply if not being strongly attracted to ship
     if (!this.isBeingAttracted) {
-      const pushForce = pushVelocity.clone().multiplyScalar(strength)
-      this.velocity.add(pushForce)
+      this.velocity.addScaledVector(pushVelocity, strength)
     }
   }
 
