@@ -156,6 +156,9 @@ export class Game {
   // Ship force field scratch (see ForceField.ts): reused every frame, never stored.
   private readonly cachedFieldAsteroidPos: THREE.Vector3 = new THREE.Vector3()
   private readonly cachedFieldAsteroidVel: THREE.Vector3 = new THREE.Vector3()
+  // Split scratch (splitAsteroid): reused per split, never stored on an entity.
+  private readonly cachedSplitParentVel: THREE.Vector3 = new THREE.Vector3()
+  private readonly cachedSplitChildVel: THREE.Vector3 = new THREE.Vector3()
   private cachedBounds = {
     width: 0,
     height: 0,
@@ -358,7 +361,7 @@ export class Game {
     this.hud = new HUD(container, this.i18n)
 
     // Set up high score name prompt callback
-    this.highScoreManager.setOnNamePrompt((score: number) => {
+    this.highScoreManager.setOnNamePrompt((_score: number) => {
       const overlay = document.getElementById('highscore-name-overlay') as HTMLElement | null
       if (overlay) {
         overlay.style.display = 'flex'
@@ -882,14 +885,12 @@ export class Game {
     this.scene.add(this.boss.getShieldMesh())
 
     // Show boss notification
-    const t = this.i18n.getTranslations()
     this.hud.showPowerUpNotification('⚠️ BOSS INCOMING!', '#ff0000', 3.0)
     this.soundManager.playSwarmSound() // Use swarm sound for boss warning
   }
 
   private spawnAlienFlockAtPosition(position: THREE.Vector3) {
     // Spawn a single alien flock at the specified position
-    const bounds = this.getScreenBounds()
     const currentSwarmId = this.nextSwarmId++
     
     // Use current wave difficulty for swarm
@@ -1932,7 +1933,6 @@ export class Game {
       }
       
       // Show notification
-      const t = this.i18n.getTranslations()
       this.hud.showPowerUpNotification(`💀 BOSS DEFEATED! +${bossPoints}`, '#ff0000', 3.0)
       
       this.boss = null
@@ -2585,7 +2585,9 @@ export class Game {
     for (let i = this.torpedos.length - 1; i >= 0; i--) {
       const torpedo = this.torpedos[i]
       const nearby = this.targetGrid.getNearby(torpedo)
-      let torpedoHit = false
+      // Write-only flag: nothing reads it, so a torpedo can still hit twice in
+      // one frame. Left in place, it marks where the break should go.
+      let _torpedoHit = false
 
       for (const entity of nearby) {
         if (entity === torpedo) continue
@@ -2602,7 +2604,7 @@ export class Game {
             }
             if (this.collision.checkCollision(torpedo, asteroid)) {
               this.handleTorpedoAsteroidCollision(torpedo, asteroid, i, asteroidIndex)
-              torpedoHit = true
+              _torpedoHit = true
               break
             }
           }
@@ -2769,6 +2771,8 @@ export class Game {
           if (asteroidIndex !== undefined && asteroidIndex < this.asteroids.length) {
             // Verify asteroid is still at expected index
             if (this.asteroids[asteroidIndex] !== asteroid) continue
+            // A collapsing rock is a ghost: no second missile may split it again
+            if (asteroid.isDyingNow()) continue
             if (this.collision.checkCollision(missile, asteroid)) {
               this.handleMissileAsteroidCollision(missile, asteroid, i, asteroidIndex)
               missileHit = true
@@ -3114,8 +3118,6 @@ export class Game {
     // Assign unique swarm ID for this entire swarm
     const currentSwarmId = this.nextSwarmId++
 
-    // Get ship position to spawn far away
-    const shipPos = this.ship.getPosition()
     const bounds = this.getScreenBounds()
 
     // Spawn from random edge, far from player
@@ -3247,9 +3249,10 @@ export class Game {
       const distance = asteroid.getPosition().distanceTo(position)
 
       if (distance < blastRadius) {
-        // Destroy asteroid
-        this.scene.remove(asteroid.getMesh())
-        this.asteroids.splice(i, 1)
+        if (asteroid.isDyingNow()) continue
+        // Destroy asteroid: it collapses (visual ghost) so the blast does not
+        // make a whole ring of rocks vanish on one frame
+        asteroid.triggerShatterAnimation()
 
         // Add score with multiplier (half points for bomb kills)
         let baseScore = 5 // Default fallback
@@ -3818,13 +3821,13 @@ export class Game {
     }
   }
 
-  private handleTorpedoAsteroidCollision(torpedo: Torpedo, asteroid: Asteroid, torpedoIndex: number, asteroidIndex: number) {
+  private handleTorpedoAsteroidCollision(torpedo: Torpedo, asteroid: Asteroid, torpedoIndex: number, _asteroidIndex: number) {
     this.torpedoPool.release(torpedo)
     this.torpedos.splice(torpedoIndex, 1)
 
-    // Remove asteroid (torpedo destroys it instantly)
-    this.scene.remove(asteroid.getMesh())
-    this.asteroids.splice(asteroidIndex, 1)
+    // The rock collapses (visual ghost, see triggerShatterAnimation) instead of
+    // blinking out; the update loop removes the mesh when the collapse ends.
+    asteroid.triggerShatterAnimation()
 
     // Create large explosion effect
     this.particleSystem.createExplosion(asteroid.getPosition(), 0xffaa00, 18)
@@ -3876,7 +3879,7 @@ export class Game {
   }
 
   // Celebrate wave progression with sound, screen flash, and visual effects
-  private handleBulletAsteroidCollision(bullet: Bullet, asteroid: Asteroid, bulletIndex: number, asteroidIndex: number) {
+  private handleBulletAsteroidCollision(bullet: Bullet, asteroid: Asteroid, bulletIndex: number, _asteroidIndex: number) {
     // Get bullet velocity before removing it
     const bulletVelocity = bullet.getVelocity()
 
@@ -3904,24 +3907,23 @@ export class Game {
       // Add to score based on asteroid size (with multiplier)
       // Scoring: smaller asteroids = more points (harder to hit)
       const multiplier = this.ship.getScoreMultiplier()
-      const isTiny = asteroid.getSize() === 'tiny'
 
       switch (asteroid.getSize()) {
         case 'xlarge':
           this.score += 10 * multiplier
-          this.splitAsteroid(asteroid)
+          this.splitAsteroid(asteroid, bulletVelocity)
           break
         case 'large':
           this.score += 20 * multiplier
-          this.splitAsteroid(asteroid)
+          this.splitAsteroid(asteroid, bulletVelocity)
           break
         case 'medium':
           this.score += 50 * multiplier
-          this.splitAsteroid(asteroid)
+          this.splitAsteroid(asteroid, bulletVelocity)
           break
         case 'small':
           this.score += 100 * multiplier
-          this.splitAsteroid(asteroid)
+          this.splitAsteroid(asteroid, bulletVelocity)
           break
         case 'tiny':
           this.score += 150 * multiplier
@@ -3931,9 +3933,9 @@ export class Game {
           return
       }
 
-      // Remove asteroid from scene and array (for non-tiny asteroids)
-      this.scene.remove(asteroid.getMesh())
-      this.asteroids.splice(asteroidIndex, 1)
+      // A split rock collapses into its fragments instead of blinking out; the
+      // update loop removes the ghost mesh when the collapse is over.
+      asteroid.triggerShatterAnimation()
 
       // Chance to spawn buildup or power-up when asteroid is destroyed
       this.spawnBuildupOrPowerUp(asteroid.getPosition())
@@ -3947,8 +3949,17 @@ export class Game {
     }
   }
 
-  private splitAsteroid(asteroid: Asteroid) {
+  /**
+   * Break a rock into its children. The children are spawned AT the parent's
+   * centre and thrown outward in a fan around the impact direction, each one
+   * carrying a share of the parent's momentum plus the burst. Before, each
+   * child was placed at a random point 1-2.5 units away with a random velocity
+   * kick, so a split looked like three unrelated rocks blinking into existence
+   * instead of one rock coming apart.
+   */
+  private splitAsteroid(asteroid: Asteroid, burstDir?: THREE.Vector3) {
     const position = asteroid.getPosition()
+    const parentVelocity = asteroid.getVelocityOut(this.cachedSplitParentVel)
     const size = asteroid.getSize()
     let nextSize: AsteroidSize | null = null
     let splitCount = 2 // Most asteroids split into 2
@@ -3979,19 +3990,27 @@ export class Game {
 
     // Create child asteroids if there's a next size
     if (nextSize) {
+      // Burst axis: the bullet/missile direction when the caller knows it, a
+      // random one otherwise. Fragments leave in a fan around that axis.
+      const baseAngle = burstDir
+        ? Math.atan2(burstDir.y, burstDir.x)
+        : Math.random() * Math.PI * 2
+
       for (let i = 0; i < splitCount; i++) {
-        // Compute spread offset relative to parent's position
-        const spreadAngle = (Math.random() * Math.PI * 2)
-        const spreadDistance = 1.0 + Math.random() * 1.5
-        const childPosition = new THREE.Vector3(
-          position.x + Math.cos(spreadAngle) * spreadDistance,
-          position.y + Math.sin(spreadAngle) * spreadDistance,
-          0
-        )
+        // Even fan with jitter, so children never leave along the same line and
+        // the debris does not look perfectly symmetric.
+        const angle = baseAngle + (i / splitCount) * Math.PI * 2 + (Math.random() - 0.5) * 1.1
+        const burst = 2.4 + Math.random() * 1.8 // outward kick, units/sec
 
-        const newAsteroid = new Asteroid(nextSize, childPosition, this.wave, false)
+        // Spawned AT the parent, not at a random offset: the eye has to see the
+        // pieces come out of the rock that just broke.
+        const newAsteroid = new Asteroid(nextSize, position, this.wave, false)
+        const childVelocity = this.cachedSplitChildVel
+        childVelocity.x = parentVelocity.x * 0.55 + Math.cos(angle) * burst
+        childVelocity.y = parentVelocity.y * 0.55 + Math.sin(angle) * burst
+        newAsteroid.setVelocity(childVelocity)
 
-        // Trigger bouncy split animation
+        // Fragment grows out of the parent instead of appearing at full size
         newAsteroid.triggerSplitAnimation()
 
         this.asteroids.push(newAsteroid)
@@ -4532,11 +4551,13 @@ export class Game {
               y: -3 + sideProgress * 3
             }
         }
+        // Every side is covered above; this only closes the fall-through path
+        // the linter insists a case body must not have.
+        return { x: 0, y: 0 }
       }
 
       case 'chain-straight': {
         // Long straight chain - ships in a line
-        const chainLength = total * baseSpacing * 1.5
         const offset = (index - total / 2) * baseSpacing
         if (side === 0 || side === 1) {
           // Top/bottom: horizontal chain
@@ -4845,7 +4866,7 @@ export class Game {
     // NOTE: Asteroid takes no damage and survives the collision, but bounces dramatically!
   }
 
-  private handleWeaponArmAsteroidCollision(arm: RotatingWeaponArm, asteroid: Asteroid, asteroidIndex: number, weaponSystem: any): void {
+  private handleWeaponArmAsteroidCollision(arm: RotatingWeaponArm, asteroid: Asteroid, _asteroidIndex: number, weaponSystem: any): void {
     // Calculate impact velocity from rotating weapon (tangential velocity)
     const weaponVelocity = arm.getVelocity()
 
@@ -4853,9 +4874,9 @@ export class Game {
     const isDestroyed = asteroid.takeDamage(1, weaponVelocity)
 
     if (isDestroyed) {
-      // Remove asteroid from scene and array
-      this.scene.remove(asteroid.getMesh())
-      this.asteroids.splice(asteroidIndex, 1)
+      // The rock collapses into its fragments (visual ghost, see
+      // triggerShatterAnimation) instead of disappearing in one frame.
+      asteroid.triggerShatterAnimation()
 
       // Create explosion effect
       this.particleSystem.createExplosion(asteroid.getPosition(), 0xff6600, 20)
@@ -4973,7 +4994,7 @@ export class Game {
     weaponSystem.removeArm(arm)
   }
 
-  private handleMissileAsteroidCollision(missile: HomingMissile, asteroid: Asteroid, missileIndex: number, asteroidIndex: number): void {
+  private handleMissileAsteroidCollision(missile: HomingMissile, asteroid: Asteroid, missileIndex: number, _asteroidIndex: number): void {
     // Get missile velocity before removing it
     const missileVelocity = missile.getVelocity()
 
@@ -4987,8 +5008,9 @@ export class Game {
 
     if (isDestroyed) {
       // Remove asteroid from scene and array
-      this.scene.remove(asteroid.getMesh())
-      this.asteroids.splice(asteroidIndex, 1)
+      // Collapse into the fragments rather than blinking out (see
+      // triggerShatterAnimation); the update loop drops the ghost later.
+      asteroid.triggerShatterAnimation()
 
       // Create explosion effect - red/orange for missile impact
       this.particleSystem.createExplosion(asteroid.getPosition(), 0xff3300, 25)
@@ -5008,19 +5030,19 @@ export class Game {
       switch (asteroid.getSize()) {
         case 'xlarge':
           this.score += 10 * multiplier
-          this.splitAsteroid(asteroid)
+          this.splitAsteroid(asteroid, missileVelocity)
           break
         case 'large':
           this.score += 20 * multiplier
-          this.splitAsteroid(asteroid)
+          this.splitAsteroid(asteroid, missileVelocity)
           break
         case 'medium':
           this.score += 50 * multiplier
-          this.splitAsteroid(asteroid)
+          this.splitAsteroid(asteroid, missileVelocity)
           break
         case 'small':
           this.score += 100 * multiplier
-          this.splitAsteroid(asteroid)
+          this.splitAsteroid(asteroid, missileVelocity)
           break
         case 'tiny':
           this.score += 150 * multiplier

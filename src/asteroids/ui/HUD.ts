@@ -42,6 +42,9 @@ export class HUD {
   private i18n: LocalizationManager
   private restartHandler: (() => void) | undefined
   private notificationTimer: ReturnType<typeof setTimeout> | undefined
+  // Running WAAPI animations of the power-up notification. Cancelled and
+  // restarted on every new notification, same as the level announcement.
+  private readonly notificationAnimations: Animation[] = []
   // Pending steps of the level-announcement animation (pulse, fade-out).
   private readonly announcementTimers: ReturnType<typeof setTimeout>[] = []
   // Running Web Animations for the level announcement. Cancelling an animation
@@ -148,7 +151,8 @@ export class HUD {
     this.notificationElement.style.textAlign = 'center'
     this.notificationElement.style.textShadow = '3px 3px 6px rgba(0,0,0,0.8)'
     this.notificationElement.style.opacity = '0'
-    this.notificationElement.style.transition = 'opacity 0.3s'
+    // No CSS transition: the pop-in / fade-out is driven by the Web Animations
+    // API below, and a transition would fight it on every restart.
     this.notificationElement.style.pointerEvents = 'none'
     this.notificationElement.style.zIndex = '1000'
     this.notificationElement.style.padding = '0 clamp(10px, 2vw, 20px)'
@@ -369,7 +373,9 @@ export class HUD {
     this.highScoreElement.textContent = `${t.highscores.topScores}: ${top.score} (${top.name})`
   }
 
-  public saveHighScoreName(score: number, name: string): void {
+  // Only hides the name-entry overlay; the score/name are already stored by
+  // HighScoreManager in the caller, hence the ignored parameters.
+  public saveHighScoreName(_score: number, _name: string): void {
     // This is called from Game.ts after the user enters their name
     const overlay = document.getElementById('highscore-name-overlay') as HTMLElement | null
     if (overlay) {
@@ -405,35 +411,86 @@ export class HUD {
   }
 
   public showPowerUpNotification(message: string, color: string, duration: number = 2, size: 'large' | 'medium' | 'small' = 'large') {
-    this.notificationElement.textContent = message
-    this.notificationElement.style.color = color
-    this.notificationElement.style.opacity = '1'
+    const el = this.notificationElement
+    el.textContent = message
+    el.style.color = color
+
+    // Coloured halo matching the power-up colour, so the text still reads over
+    // bright explosions. Written once per notification, never per frame.
+    const glow = size === 'small' ? 8 : size === 'medium' ? 14 : 22
+    el.style.textShadow =
+      `2px 2px 4px rgba(0,0,0,0.8), 0 0 ${glow}px ${color}, 0 0 ${glow * 2}px ${color}`
 
     // Set font size based on notification type
     switch (size) {
       case 'large':
         // Power-ups: largest (default)
-        this.notificationElement.style.fontSize = 'clamp(20px, 5vw, 36px)'
+        el.style.fontSize = 'clamp(20px, 5vw, 36px)'
         break
       case 'medium':
         // Buildups: medium size
-        this.notificationElement.style.fontSize = 'clamp(14px, 3.5vw, 24px)'
+        el.style.fontSize = 'clamp(14px, 3.5vw, 24px)'
         break
       case 'small':
         // Swarm messages: smallest
-        this.notificationElement.style.fontSize = 'clamp(12px, 2.5vw, 18px)'
+        el.style.fontSize = 'clamp(12px, 2.5vw, 18px)'
         break
     }
 
-    // Fade out after duration (cancel any pending fade from a previous
-    // notification, otherwise an older timer hid the newer message early)
+    // A new notification replaces the running one outright: cancel its
+    // animations and timer, otherwise the old fade-out hides the new text.
+    this.cancelNotificationAnimation()
     if (this.notificationTimer !== undefined) {
       clearTimeout(this.notificationTimer)
+      this.notificationTimer = undefined
     }
+
+    // Entrance: pop in with a slight overshoot (arcade "stamp"), then drift up
+    // a few pixels while it holds, then fade out shrinking a little. Like the
+    // level announcement, only opacity and transform are animated, so the whole
+    // thing runs on the compositor — no layout, no repaint of the canvas on the
+    // frame a power-up is picked up. Every keyframe repeats translateX(-50%)
+    // because that is the element's own centring transform.
+    if (typeof el.animate === 'function') {
+      const totalMs = Math.max(duration, 0.9) * 1000
+      const fadeOutMs = 350
+      const holdEnd = 1 - fadeOutMs / totalMs
+      const pop = size === 'large' ? 1.14 : size === 'medium' ? 1.1 : 1.06
+
+      this.notificationAnimations.push(el.animate([
+        { offset: 0, opacity: 0, easing: 'cubic-bezier(0.2, 0.9, 0.3, 1.2)' },
+        { offset: 0.08, opacity: 1 },
+        { offset: holdEnd, opacity: 1, easing: 'ease-in' },
+        { offset: 1, opacity: 0 }
+      ], { duration: totalMs, fill: 'none' }))
+
+      this.notificationAnimations.push(el.animate([
+        { offset: 0, transform: 'translateX(-50%) translateY(14px) scale(0.6)', easing: 'cubic-bezier(0.2, 1.4, 0.4, 1)' },
+        { offset: 0.06, transform: 'translateX(-50%) translateY(0px) scale(1)', easing: 'ease-in-out' },
+        { offset: 0.1, transform: `translateX(-50%) translateY(0px) scale(${pop})`, easing: 'ease-in-out' },
+        { offset: 0.16, transform: 'translateX(-50%) translateY(0px) scale(1)', easing: 'linear' },
+        { offset: 1, transform: 'translateX(-50%) translateY(-18px) scale(0.94)' }
+      ], { duration: totalMs, fill: 'none' }))
+      // fill: 'none' is enough: both animations end where the element's own
+      // inline styles put it (opacity 0, translateX(-50%)), so no compositor
+      // layer is kept alive once the notification is over.
+      return
+    }
+
+    // Legacy fallback (no Element.animate): plain fade in, timer-driven fade out
+    // after the hold, with no pop and no drift.
+    el.style.opacity = '1'
     this.notificationTimer = setTimeout(() => {
       this.notificationTimer = undefined
-      this.notificationElement.style.opacity = '0'
+      el.style.opacity = '0'
     }, duration * 1000)
+  }
+
+  private cancelNotificationAnimation(): void {
+    for (let i = 0; i < this.notificationAnimations.length; i++) {
+      this.notificationAnimations[i].cancel()
+    }
+    this.notificationAnimations.length = 0
   }
 
   public showLevelAnnouncement(level: number) {
@@ -636,6 +693,7 @@ export class HUD {
   public dispose() {
     this.clearAnnouncementTimers()
     this.cancelAnnouncementAnimation()
+    this.cancelNotificationAnimation()
     if (this.notificationTimer !== undefined) {
       clearTimeout(this.notificationTimer)
       this.notificationTimer = undefined

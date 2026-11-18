@@ -66,14 +66,17 @@ export class Asteroid extends Entity {
   private isDying: boolean = false // Death animation for smallest rocks
   private deathProgress: number = 0
   private deathDuration: number = 0.5 // 0.5 second death animation
+  private isShattering: boolean = false // Parent collapsing into its children
   private isSplitting: boolean = false // Split animation when breaking
   private splitProgress: number = 0
-  private splitDuration: number = 0.15 // 0.15 second split bounce
+  private splitDuration: number = 0.26 // 0.26 second grow-in of a fresh fragment
   private emissiveHex: number = 0x4A3322 // Resting emissive color for this wave
   private hitFlashTimer: number = 0 // Replaces the per-hit setTimeout + palette array
   private animTime: number = 0 // Local clock (avoids a performance.now() call per frame)
 
-  constructor(size: AsteroidSize, position: THREE.Vector3, wave: number = 1, enableWarpIn: boolean = false) {
+  // `enableWarpIn` is kept for call-site compatibility; the warp-in is started
+  // explicitly through enableWarpIn() by whoever spawns the rock.
+  constructor(size: AsteroidSize, position: THREE.Vector3, wave: number = 1, _enableWarpIn: boolean = false) {
     super()
     this.size = size
     this.position.copy(position)
@@ -264,20 +267,31 @@ export class Asteroid extends Entity {
   }
 
   /**
-   * Trigger split animation - bouncy effect when rock breaks
+   * Trigger the fragment animation: a child of a broken rock grows out of the
+   * parent instead of appearing at full size in one frame, then settles with a
+   * small overshoot. Velocity is deliberately untouched — Game.ts gives the
+   * fragment its share of the parent's momentum plus an outward burst, so the
+   * growth and the direction of travel agree.
    */
   public triggerSplitAnimation() {
     this.isSplitting = true
     this.splitProgress = 0
 
-    // Add velocity boost in random direction for bounce effect
-    const boostAngle = Math.random() * Math.PI * 2
-    const boostMagnitude = 3 + Math.random() * 2 // 3-5 units/sec boost
-    this.velocity.x += Math.cos(boostAngle) * boostMagnitude
-    this.velocity.y += Math.sin(boostAngle) * boostMagnitude
+    // A little extra spin, but not the old 2-3x kick that made every split
+    // twitch like a startled top.
+    this.rotationSpeed.multiplyScalar(1.3 + Math.random() * 0.4)
+  }
 
-    // Increase rotation speed for dramatic spin
-    this.rotationSpeed.multiplyScalar(2 + Math.random()) // 2-3x faster rotation
+  /**
+   * Trigger the parent's collapse into its children. This reuses the dying
+   * state on purpose: every collision check that already skips dying rocks
+   * then skips this ghost too, so the collapsing mesh cannot be shot twice,
+   * cannot kill the ship and does not hold up level completion.
+   */
+  public triggerShatterAnimation() {
+    this.isDying = true
+    this.isShattering = true
+    this.deathProgress = 0
   }
 
   /**
@@ -302,7 +316,7 @@ export class Asteroid extends Entity {
     return this.isDying
   }
 
-  public update(deltaTime: number, ...args: any[]) {
+  public update(deltaTime: number, ..._args: any[]) {
     this.animTime += deltaTime
 
     // Expire the red hit flash (frame-driven instead of a setTimeout closure)
@@ -315,9 +329,11 @@ export class Asteroid extends Entity {
       }
     }
 
-    // Handle death animation (fancy effect for smallest rocks)
+    // Handle death animation (fancy effect for smallest rocks) or the parent's
+    // collapse into children — same ghost state, different curve
     if (this.isDying) {
-      this.deathProgress += deltaTime / this.deathDuration
+      const duration = this.isShattering ? 0.22 : this.deathDuration
+      this.deathProgress += deltaTime / duration
 
       if (this.deathProgress >= 1.0) {
         this.deathProgress = 1.0
@@ -325,8 +341,39 @@ export class Asteroid extends Entity {
         return
       }
 
-      // Ease-in-out for smooth animation
       const t = this.deathProgress
+
+      if (this.isShattering) {
+        // Collapse fast first, then crawl to nothing: the rock visibly caves
+        // in on itself in a fifth of a second instead of blinking out.
+        const collapse = (1 - t) * (1 - t)
+        // Crumbly flicker, so the silhouette is not a clean shrinking ball
+        const crumble = 1 + Math.sin(t * 48) * 0.1 * (1 - t)
+        const scale = collapse * crumble
+        this.mesh.scale.set(
+          this.targetScale.x * scale,
+          this.targetScale.y * scale,
+          this.targetScale.z * scale
+        )
+
+        // Spin up as the mass comes apart
+        const spin = 1 + t * 3
+        this.mesh.rotation.x += this.rotationSpeed.x * deltaTime * spin
+        this.mesh.rotation.y += this.rotationSpeed.y * deltaTime * spin
+        this.mesh.rotation.z += this.rotationSpeed.z * deltaTime * spin
+
+        // Brief hot fracture, then out
+        this.material.emissiveIntensity = 0.2 + (1 - t) * 1.6
+
+        // Fragments of the parent keep flying at the parent's speed
+        this.position.x += this.velocity.x * deltaTime
+        this.position.y += this.velocity.y * deltaTime
+        this.mesh.position.x = this.position.x
+        this.mesh.position.y = this.position.y
+        return
+      }
+
+      // Ease-in-out for smooth animation
       const eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2
 
       // Spin faster and faster
@@ -355,7 +402,7 @@ export class Asteroid extends Entity {
       return // Skip normal update logic
     }
 
-    // Handle split animation (bouncy effect when breaking)
+    // Handle the fragment grow-in (a fresh child of a broken rock)
     if (this.isSplitting) {
       this.splitProgress += deltaTime / this.splitDuration
 
@@ -364,17 +411,18 @@ export class Asteroid extends Entity {
         this.splitProgress = 1.0
       }
 
-      // Elastic bounce effect - overshoots then settles
+      // Grow from a shard to full size with a mild overshoot. The old version
+      // started at 1.3x and settled down, so the fragment appeared at more than
+      // full size in the very first frame — the split read as a hard cut.
       const t = this.splitProgress
-      const c4 = (2 * Math.PI) / 3
-      const eased = t === 0 ? 0 : t === 1 ? 1 : Math.pow(2, -10 * t) * Math.sin((t * 10 - 0.75) * c4) + 1
-
-      // Scale bounce - grows slightly then returns to normal
-      const bounceScale = 1 + (1 - eased) * 0.3 // Up to 1.3x size, then back to 1.0x
+      const c1 = 1.70158
+      const c3 = c1 + 1
+      const eased = 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2)
+      const growScale = 0.3 + 0.7 * eased
       this.mesh.scale.set(
-        this.targetScale.x * bounceScale,
-        this.targetScale.y * bounceScale,
-        this.targetScale.z * bounceScale
+        this.targetScale.x * growScale,
+        this.targetScale.y * growScale,
+        this.targetScale.z * growScale
       )
     }
 
