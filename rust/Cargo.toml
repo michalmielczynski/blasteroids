@@ -1,0 +1,16 @@
+[package]
+name = "blasteroids"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bevy = "0.15"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = true
+codegen-units = 1
