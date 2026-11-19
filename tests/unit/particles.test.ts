@@ -14,7 +14,7 @@
 import { describe, it, after } from 'node:test'
 import * as assert from 'node:assert/strict'
 import * as THREE from 'three'
-import { ParticleSystem } from '../../src/asteroids/systems/ParticleSystem'
+import { ParticleSystem, explosionBurstSize, EXPLOSION_MAX_LIFETIME } from '../../src/asteroids/systems/ParticleSystem'
 
 // Capacity of the pool (MAX_PARTICLES in ParticleSystem.ts:26). The exact value
 // is a performance contract: one draw call, one fixed set of buffers.
@@ -83,15 +83,17 @@ function lcg(seed: number): () => number {
 }
 
 describe('ParticleSystem', () => {
-  it('createExplosion(position, color, count) spawns exactly count particles in that colour', () => {
+  it('createExplosion(position, color, count) spawns count debris + burst dressing, all in that colour', () => {
     const { system, scene } = makeRig()
     const position = new THREE.Vector3(1.5, -2.25, 0.5)
 
     // The exact shape of the historical bomb call: colour second, count third.
     system.createExplosion(position, 0xff6600, 50)
 
+    // count is the debris request; the burst adds a shockwave ring, a core
+    // flash and embers on top (see explosionBurstSize).
     const count = system.getParticleCount()
-    assert.equal(count, 50, 'one particle per requested explosion particle')
+    assert.equal(count, explosionBurstSize(50), 'debris plus the fixed burst dressing')
     // Guard against the regression where 0xff6600 (16,711,680) was read as the count.
     assert.ok(count < 200, `plausible explosion must stay tiny, got ${count}`)
     assert.notEqual(count, 0xff6600)
@@ -102,13 +104,14 @@ describe('ParticleSystem', () => {
     for (let i = 0; i < count; i++) expectColor(points, i, 0xff6600)
   })
 
-  it('defaults to 12 particles in the default orange when only a position is given', () => {
+  it('defaults to 12 debris in the default orange when only a position is given', () => {
     const { system, scene } = makeRig()
     system.createExplosion(new THREE.Vector3(0, 0, 0))
 
-    assert.equal(system.getParticleCount(), 12)
+    const count = system.getParticleCount()
+    assert.equal(count, explosionBurstSize(12))
     const points = onlyPoints(scene)
-    for (let i = 0; i < 12; i++) expectColor(points, i, 0xff5500)
+    for (let i = 0; i < count; i++) expectColor(points, i, 0xff5500)
   })
 
   it('clamps an oversized explosion request to the pool capacity', () => {
@@ -213,9 +216,9 @@ describe('ParticleSystem', () => {
     system.update(1 / 60)
     const points = onlyPoints(scene)
     assert.equal(points.visible, true)
-    assert.equal(drawRangeCount(points), 20)
+    assert.equal(drawRangeCount(points), explosionBurstSize(20))
 
-    system.update(5) // every explosion lifetime is <= 1.5s
+    system.update(EXPLOSION_MAX_LIFETIME + 0.1) // debris, embers and the ring are all gone
     assert.equal(system.getParticleCount(), 0)
     assert.equal(points.visible, false)
     assert.equal(drawRangeCount(points), 0)
@@ -234,11 +237,12 @@ describe('ParticleSystem', () => {
     assert.equal(points.visible, false)
 
     system.createExplosion(new THREE.Vector3(), 0x00ffff, 7)
-    assert.equal(system.getParticleCount(), 7)
+    const burst = explosionBurstSize(7)
+    assert.equal(system.getParticleCount(), burst)
     // Colour is exact at spawn; update() then fades it (fadeOut: true).
-    expectColor(points, 6, 0x00ffff)
+    expectColor(points, burst - 1, 0x00ffff)
     system.update(1 / 60)
-    assert.equal(drawRangeCount(points), 7)
+    assert.equal(drawRangeCount(points), burst)
     assert.equal(points.visible, true)
   })
 
@@ -254,9 +258,9 @@ describe('ParticleSystem', () => {
     system.createExplosion(new THREE.Vector3(), 0xff00ff, 3)
     // Visibility/draw range are refreshed by update(), not by spawn() — the game
     // always calls update() before rendering its frame.
-    assert.equal(system.getParticleCount(), 3)
+    assert.equal(system.getParticleCount(), explosionBurstSize(3))
     system.update(1 / 60)
-    assert.equal(drawRangeCount(points), 3)
+    assert.equal(drawRangeCount(points), explosionBurstSize(3))
     assert.equal(points.visible, true)
 
     system.clear()

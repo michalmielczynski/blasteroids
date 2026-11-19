@@ -22,6 +22,10 @@ export interface ParticleConfig {
  * allocation after startup). Dead particles are swap-removed in O(1).
  * Appearance is a soft additive point sprite; world-space sizes are mapped
  * to pixels via an orthographic-camera scale uniform.
+ *
+ * Two sprite kinds share the pool, picked per particle by the aKind attribute:
+ * a soft dot (explosion debris, thrust, trails) and a hollow ring (shockwaves,
+ * which grow by adding to their size every frame).
  */
 const MAX_PARTICLES = 400
 
@@ -29,9 +33,12 @@ const PARTICLE_VERT = `
 uniform float uPixelScale;
 attribute float aSize;
 attribute vec3 aColor;
+attribute float aKind;
 varying vec3 vColor;
+varying float vKind;
 void main() {
   vColor = aColor;
+  vKind = aKind;
   vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
   gl_PointSize = aSize * 2.0 * uPixelScale;
   gl_Position = projectionMatrix * mvPosition;
@@ -41,14 +48,47 @@ void main() {
 const PARTICLE_FRAG = `
 precision mediump float;
 varying vec3 vColor;
+varying float vKind;
 void main() {
   vec2 c = gl_PointCoord - vec2(0.5);
   float d = length(c) * 2.0;
+  if (vKind > 0.5) {
+    // Shockwave: a thin bright band riding the sprite rim, with a faint gas
+    // halo behind it. The CPU grows the sprite over the particle's life, so the
+    // band sweeps outward for free.
+    float band = 1.0 - smoothstep(0.0, 0.16, abs(d - 0.9));
+    float halo = smoothstep(0.95, 0.25, d) * 0.12;
+    float a = max(band, halo);
+    if (a <= 0.002) discard;
+    gl_FragColor = vec4(vColor * a, a);
+    return;
+  }
   if (d > 1.0) discard;
   float alpha = (1.0 - d) * (1.0 - d);
   gl_FragColor = vec4(vColor * alpha, alpha);
 }
 `
+
+/** Sprite kinds written to aKind. */
+const KIND_DOT = 0
+const KIND_RING = 1
+
+/**
+ * Pool slots one createExplosion() request takes: the requested debris plus the
+ * burst dressing (shockwave ring, core flash, embers). Exported so the tests can
+ * assert exact counts without restating the formula.
+ */
+export function explosionBurstSize(particleCount: number): number {
+  return particleCount + 2 + Math.round(burstIntensity(particleCount) * 4)
+}
+
+/** Size class of a burst: the caller's debris count normalised to 12 = 1.0. */
+function burstIntensity(particleCount: number): number {
+  return Math.min(3, Math.max(0.35, particleCount / 12))
+}
+
+/** Longest lifetime any part of an explosion can have (embers), in seconds. */
+export const EXPLOSION_MAX_LIFETIME = 2.0
 
 export class ParticleSystem {
   private scene: THREE.Scene
@@ -68,7 +108,9 @@ export class ParticleSystem {
   private posAttr: THREE.BufferAttribute
   private colAttr: THREE.BufferAttribute
   private sizAttr: THREE.BufferAttribute
+  private kindAttr: THREE.BufferAttribute
   // aSize only changes on spawn/kill, so it does not need an upload every frame
+  // — except while a growing particle (shockwave) is alive, which sets it.
   private sizeDirty = true
 
   // Reusable upload ranges (see markUpload)
@@ -91,6 +133,9 @@ export class ParticleSystem {
   private maxLife: Float32Array
   private baseCol: Float32Array
   private fade: Uint8Array
+  private kind: Uint8Array
+  /** World units of sprite growth per second (0 for everything but shockwaves). */
+  private grow: Float32Array
 
   constructor(scene: THREE.Scene, camera: THREE.OrthographicCamera) {
     this.scene = scene
@@ -105,20 +150,25 @@ export class ParticleSystem {
     this.maxLife = new Float32Array(MAX_PARTICLES)
     this.baseCol = new Float32Array(MAX_PARTICLES * 3)
     this.fade = new Uint8Array(MAX_PARTICLES)
+    this.kind = new Uint8Array(MAX_PARTICLES)
+    this.grow = new Float32Array(MAX_PARTICLES)
 
     this.geometry = new THREE.BufferGeometry()
     this.posAttr = new THREE.BufferAttribute(this.pos, 3)
     this.colAttr = new THREE.BufferAttribute(this.col, 3)
     this.sizAttr = new THREE.BufferAttribute(this.siz, 1)
+    this.kindAttr = new THREE.BufferAttribute(this.kind, 1)
     this.geometry.setAttribute('position', this.posAttr)
     this.geometry.setAttribute('aColor', this.colAttr)
     this.geometry.setAttribute('aSize', this.sizAttr)
+    this.geometry.setAttribute('aKind', this.kindAttr)
     this.geometry.setDrawRange(0, 0)
     // All three are re-specified every frame; the default STATIC_DRAW hint makes
     // some drivers keep a stale shadow copy of the buffer.
     this.posAttr.setUsage(THREE.DynamicDrawUsage)
     this.colAttr.setUsage(THREE.DynamicDrawUsage)
     this.sizAttr.setUsage(THREE.DynamicDrawUsage)
+    this.kindAttr.setUsage(THREE.DynamicDrawUsage)
 
     this.material = new THREE.ShaderMaterial({
       uniforms: { uPixelScale: { value: 22.5 } },
@@ -159,7 +209,9 @@ export class ParticleSystem {
     vx: number, vy: number, vz: number,
     color: number, size: number, lifetime: number,
     fadeOut: boolean,
-    gx: number, gy: number, gz: number
+    gx: number, gy: number, gz: number,
+    kind: number = KIND_DOT,
+    grow: number = 0
   ): boolean {
     if (this.count >= MAX_PARTICLES) return false
     const i = this.count
@@ -176,6 +228,8 @@ export class ParticleSystem {
     this.col[i3] = r; this.col[i3 + 1] = g; this.col[i3 + 2] = b
 
     this.siz[i] = size
+    this.kind[i] = kind
+    this.grow[i] = grow
     this.sizeDirty = true
     this.life[i] = lifetime
     this.maxLife[i] = lifetime
@@ -197,6 +251,8 @@ export class ParticleSystem {
       this.grav[i3] = this.grav[l3]; this.grav[i3 + 1] = this.grav[l3 + 1]; this.grav[i3 + 2] = this.grav[l3 + 2]
       this.baseCol[i3] = this.baseCol[l3]; this.baseCol[i3 + 1] = this.baseCol[l3 + 1]; this.baseCol[i3 + 2] = this.baseCol[l3 + 2]
       this.siz[i] = this.siz[last]
+      this.kind[i] = this.kind[last]
+      this.grow[i] = this.grow[last]
       this.life[i] = this.life[last]
       this.maxLife[i] = this.maxLife[last]
       this.fade[i] = this.fade[last]
@@ -217,6 +273,19 @@ export class ParticleSystem {
   }
 
   public createExplosion(position: THREE.Vector3, color: number = 0xff5500, particleCount: number = 12): void {
+    const intensity = burstIntensity(particleCount)
+
+    this.createShockwave(position, color, 1.1 + intensity * 1.5, 0.26 + intensity * 0.12)
+    // Core flash: one large, very short sprite, so the hit reads as a flash of
+    // light before the debris becomes legible.
+    this.spawn(
+      position.x, position.y, position.z,
+      0, 0, 0,
+      color, 0.35 + intensity * 0.3, 0.12,
+      true,
+      0, 0, 0
+    )
+
     for (let i = 0; i < particleCount; i++) {
       const angle = Math.random() * Math.PI * 2
       const speed = 2 + Math.random() * 3
@@ -228,7 +297,39 @@ export class ParticleSystem {
         0, -1, 0
       )
     }
+
+    // Embers: slow, long-lived leftovers. Only worth pool slots on the big hits.
+    const embers = Math.round(intensity * 4)
+    for (let i = 0; i < embers; i++) {
+      const angle = Math.random() * Math.PI * 2
+      const speed = 0.4 + Math.random() * 1.1
+      this.spawn(
+        position.x, position.y, position.z,
+        Math.cos(angle) * speed, Math.sin(angle) * speed, (Math.random() - 0.5) * 0.4,
+        color, 0.05 + Math.random() * 0.06, 1.1 + Math.random() * 0.9,
+        true,
+        0, -0.35, 0
+      )
+    }
   }
+
+  /**
+   * Expanding shockwave ring. One pool slot: the sprite grows instead of the
+   * ring being traced by many particles.
+   */
+  public createShockwave(position: THREE.Vector3, color: number, maxRadius: number, lifetime: number): void {
+    const startRadius = maxRadius * 0.18
+    this.spawn(
+      position.x, position.y, position.z,
+      0, 0, 0,
+      color, startRadius, lifetime,
+      true,
+      0, 0, 0,
+      KIND_RING,
+      (maxRadius - startRadius) / Math.max(0.001, lifetime)
+    )
+  }
+
 
   public createThrustEffect(position: THREE.Vector3, rotation: number, particleCount: number = 3): void {
     // Backward direction (opposite to ship's facing)
@@ -312,6 +413,13 @@ export class ParticleSystem {
         this.col[i3] = this.baseCol[i3] * ratio
         this.col[i3 + 1] = this.baseCol[i3 + 1] * ratio
         this.col[i3 + 2] = this.baseCol[i3 + 2] * ratio
+      }
+
+      if (this.grow[i] > 0) {
+        // Shockwaves expand by size, not by velocity — the ring shader draws at
+        // the sprite rim, so growth here is what makes it sweep outward.
+        this.siz[i] += this.grow[i] * deltaTime
+        this.sizeDirty = true
       }
     }
 

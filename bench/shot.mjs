@@ -16,6 +16,9 @@
 //   --bench=SCENARIO                load a bench scenario (calm|busy|chaos|
 //                                   particle-storm|bullet-hell|boss) instead of
 //                                   clicking through the welcome screen
+//   --explode                       trigger three known explosions (small/medium/
+//                                   large) right before the shots, for verifying
+//                                   burst visuals without waiting for a hit
 //   --quiet                         do not print the perf line
 import { mkdirSync } from 'node:fs'
 import path from 'node:path'
@@ -65,6 +68,19 @@ try {
   }
 
   await sleep(playMs)
+
+  if (args.explode) {
+    // __game is exposed by ?debug=1; particleSystem is TS-private but reachable
+    // at runtime, which is exactly what a visual harness needs.
+    await page.evaluate(() => {
+      const g = window.__game
+      const at = (x, y) => g.camera.position.clone().set(x, y, 0)
+      g.particleSystem.createExplosion(at(-4.5, 2.5), 0xff6600, 40)
+      g.particleSystem.createExplosion(at(3.5, 0), 0x00ffff, 12)
+      g.particleSystem.createExplosion(at(-1, -4), 0xff00ff, 3)
+    })
+    await sleep(140) // one rendered frame with the ring already expanded
+  }
 
   mkdirSync(path.dirname(out), { recursive: true })
   const [base, ext] = out.match(/^(.*)\.([a-z]+)$/i)?.slice(1) ?? [out, 'png']
