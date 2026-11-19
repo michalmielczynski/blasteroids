@@ -38,8 +38,11 @@ const BLOOM_PRESETS: Record<'standard' | 'performance', BloomPreset> = {
   // Threshold sits above the lit hull colours (Phong/Standard diffuse tops out
   // around 0.5 here) and below the emissive/additive neon, so the glow lands on
   // the things the game already marks as bright without a second scene render.
-  standard: { strength: 0.9, radius: 0.55, threshold: 0.62, bufferScale: 1 },
-  performance: { strength: 0.75, radius: 0.5, threshold: 0.66, bufferScale: 0.5 },
+  // Strength is 20% below the values that shipped first: the halo read as a
+  // wash over the ship rather than as light off it. threshold is untouched —
+  // it decides *what* glows, strength only how loud.
+  standard: { strength: 0.72, radius: 0.55, threshold: 0.62, bufferScale: 1 },
+  performance: { strength: 0.6, radius: 0.5, threshold: 0.66, bufferScale: 0.5 },
 }
 
 /** Linear luminance every bullet is pushed to — clears both preset thresholds. */
