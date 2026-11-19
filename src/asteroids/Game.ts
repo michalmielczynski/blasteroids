@@ -16,6 +16,7 @@ import { HUD } from './ui/HUD'
 import { PauseMenu } from './ui/PauseMenu'
 import { TouchInputManager } from './ui/TouchInput'
 import { ParticleSystem } from './systems/ParticleSystem'
+import { HitStop } from './systems/HitStop'
 import { PostProcessing } from './systems/PostProcessing'
 import { SoundManager } from './systems/SoundManager'
 import { PowerUp } from './entities/PowerUp'
@@ -226,6 +227,9 @@ export class Game {
   }
   private benchLoopStopped = false
   private prevFrameNow = 0
+
+  /** Slow-motion window opened by the hits that should land (see systems/HitStop). */
+  private hitStop = new HitStop()
   private cachedBlackHolePullForce: THREE.Vector3 = new THREE.Vector3()
 
   // Cached HUD power-up snapshot. ship.getActivePowerUps() allocates a Map plus
@@ -1507,8 +1511,11 @@ export class Game {
       // teleports every entity several frames' worth and can kill the player
       // the instant they come back to the tab.
       const rawDelta = (frameNow - this.lastTime) / 1000
-      const deltaTime = rawDelta > 0.25 ? 1 / 60 : rawDelta
+      let deltaTime = rawDelta > 0.25 ? 1 / 60 : rawDelta
       this.lastTime = frameNow
+
+      // Hit-stop: the heavy hits buy the eye a few frames of slow motion.
+      deltaTime = this.hitStop.consume(deltaTime)
 
       const updateStart = prof ? performance.now() : 0
       this.update(deltaTime)
@@ -1933,6 +1940,7 @@ export class Game {
       const bossPos = this.boss.getPosition()
       this.particleSystem.createExplosion(bossPos, 0xff0000, 100)
       this.cameraController.addShake('explosion', 1.5)
+      this.hitStop.add(0.14)
       this.soundManager.playPositionalSfx('explosion', bossPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
       
       // Award points for boss kill
@@ -3713,6 +3721,9 @@ export class Game {
     // Create screen shake effect (stronger for ship death)
     this.cameraController.addShake('explosion', 0.8)
 
+    // The player's own death is the heaviest hit in the game.
+    this.hitStop.add(0.12)
+
     // Play death sound with positional panning based on collision point
     const collisionPos = asteroid.getPosition()
     this.soundManager.playPositionalSfx('explosion', collisionPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
@@ -4036,6 +4047,11 @@ export class Game {
         this.scene.add(newAsteroid.getMesh())
       }
     }
+
+    // Only the big breaks get a window: a tiny rock popping every few frames
+    // would put the game permanently in slow motion.
+    if (size === 'xlarge') this.hitStop.add(0.055)
+    else if (size === 'large') this.hitStop.add(0.035)
   }
 
   private mergeAsteroid(asteroid: Asteroid, asteroidIndex: number, blackholePos: THREE.Vector3) {

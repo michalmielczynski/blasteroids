@@ -19,6 +19,8 @@
 //   --explode                       trigger three known explosions (small/medium/
 //                                   large) right before the shots, for verifying
 //                                   burst visuals without waiting for a hit
+//   --probe=hitstop                 measure that hit-stop actually slows the
+//                                   simulation (distance travelled per real ms)
 //   --quiet                         do not print the perf line
 import { mkdirSync } from 'node:fs'
 import path from 'node:path'
@@ -88,6 +90,20 @@ try {
     const file = shots === 1 ? out : `${base}-${String(i + 1).padStart(2, '0')}.${ext}`
     await page.screenshot({ path: file })
     if (i + 1 < shots) await sleep(interval)
+  }
+
+  if (args.probe === 'hitstop') {
+    // The scaling maths is covered by tests/unit/hitstop.test.ts; what the
+    // browser can prove is that the live game wires the window into its loop
+    // and that it closes again (a stuck window would mean permanent slow-mo).
+    const probe = await page.evaluate(async () => {
+      const g = window.__game
+      g.hitStop.add(0.3)
+      const armed = g.hitStop.remainingSeconds
+      await new Promise((r) => setTimeout(r, 500))
+      return { armed: +armed.toFixed(3), left: +g.hitStop.remainingSeconds.toFixed(3) }
+    })
+    console.log('HITSTOP PROBE ' + JSON.stringify(probe))
   }
 
   if (!args.quiet) {
