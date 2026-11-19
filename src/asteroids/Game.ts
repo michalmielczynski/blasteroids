@@ -9,7 +9,6 @@ import { BlackHole } from './entities/BlackHole'
 import { AlienShip } from './entities/AlienShip'
 import { AlienFlock, type FlockPattern, type SwarmType } from './entities/AlienFlock'
 import { AlienCommandShip } from './entities/AlienCommandShip'
-import { type EntityType } from './entities/Entity'
 import { Physics } from './systems/Physics'
 import { Collision } from './systems/Collision'
 import { Input, isTextEntryActive } from './systems/Input'
@@ -17,17 +16,18 @@ import { HUD } from './ui/HUD'
 import { PauseMenu } from './ui/PauseMenu'
 import { TouchInputManager } from './ui/TouchInput'
 import { ParticleSystem } from './systems/ParticleSystem'
+import { PostProcessing } from './systems/PostProcessing'
 import { SoundManager } from './systems/SoundManager'
 import { PowerUp } from './entities/PowerUp'
 import type { PowerUpType } from './entities/PowerUp'
 import { CameraController } from './systems/CameraController'
 import { RotatingWeaponArm } from './entities/RotatingWeapon'
-import { Buildup, type BuildupType } from './entities/Buildup'
+import { Buildup } from './entities/Buildup'
 import type { LocalizationManager } from '../systems/LocalizationManager'
 import { LightPool } from './utils/LightPool'
 import { SpatialGrid } from './systems/SpatialGrid'
 import { FORCE_FIELD_RADIUS_SQ, pushAcceleration } from './systems/ForceField'
-import { HighScoreManager, type HighScoreEntry } from './systems/HighScoreManager'
+import { HighScoreManager } from './systems/HighScoreManager'
 import { VisualEffects } from './systems/VisualEffects'
 import { WaveManager } from './systems/WaveManager'
 import { ObjectPool } from './systems/ObjectPool'
@@ -93,6 +93,7 @@ export class Game {
   private soundManager!: SoundManager
   private cameraController!: CameraController
   private visualEffects!: VisualEffects
+  private postFX!: PostProcessing
   private waveManager!: WaveManager
   private lightPool: LightPool
   private spatialGrid: SpatialGrid
@@ -330,6 +331,20 @@ export class Game {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
     this.renderer.toneMappingExposure = 1.2
     container.appendChild(this.renderer.domElement)
+
+    // Post-processing chain (bloom + CRT grade). ?bench-quality=low keeps the
+    // old direct-render path so the software-GL benchmark measures the scene,
+    // not the composer.
+    this.postFX = new PostProcessing(
+      this.renderer,
+      this.scene,
+      this.camera,
+      container.clientWidth,
+      container.clientHeight,
+    )
+    if (benchLowQuality) {
+      this.postFX.setQuality('off', container.clientWidth, container.clientHeight)
+    }
 
     // Enhanced lighting for PBR materials
     // Ambient light provides base illumination
@@ -694,6 +709,7 @@ export class Game {
       this.camera.right = frustumSize * aspect
       this.camera.updateProjectionMatrix()
       this.renderer.setSize(container.clientWidth, container.clientHeight)
+      this.postFX?.setSize(container.clientWidth, container.clientHeight)
       this.updateCachedBounds()
     }
   }
@@ -1514,10 +1530,13 @@ export class Game {
       // Render on game over screen
     }
 
-    // Direct render (PostProcessing was removed for performance/visual quality)
+    // Post-processing chain (falls back to a direct render when quality is off)
     const renderStart = prof ? performance.now() : 0
     if (!this.benchSkipRender) {
-      this.renderer.render(this.scene, this.camera)
+      const frameDelta = this.prevFrameNow
+        ? Math.min((frameNow - this.prevFrameNow) / 1000, 0.1)
+        : 1 / 60
+      this.postFX.render(frameDelta)
     }
     const renderMs = prof ? performance.now() - renderStart : 0
 
@@ -4174,7 +4193,7 @@ export class Game {
     }
   }
 
-  private trySpawnAlienFlock(deltaTime: number): void {
+  private trySpawnAlienFlock(_deltaTime: number): void {
     const currentTime = performance.now() / 1000
 
     // ULTRA AGGRESSIVE spawn frequency for exciting high-level gameplay!
@@ -4363,8 +4382,6 @@ export class Game {
       attempts++
 
     } while (distanceFromShip < minDistanceFromShip && attempts < 10)
-
-    const spawnPosition = new THREE.Vector3(spawnX, spawnY, 0)
 
     // Choose spawn formation - favor chain/garland patterns on higher waves
     let formations: string[]
@@ -5274,6 +5291,7 @@ export class Game {
       }
     })
 
+    this.postFX?.dispose()
     this.renderer.dispose()
 
     if (this.renderer.domElement.parentElement) {

@@ -46,6 +46,8 @@ const rounds = parseInt(flag('rounds', '1'), 10)
 const sizeArg = flag('size', '800x450')
 const [width, height] = sizeArg.split('x').map((n) => parseInt(n, 10))
 const quality = flag('quality', 'off')
+// Post-processing quality for the GL rounds ('' = the game's own default).
+const fx = flag('fx', '')
 const port = parseInt(flag('port', '4173'), 10)
 const noBuild = has('no-build')
 const doList = has('list')
@@ -155,13 +157,13 @@ async function runScenario(browser, scenario, seed, round) {
   // Unique per-run token: a stale done flag from a previous scenario
   // (localStorage persists across scenarios in one browser session) must not match.
   const token = scenario + ':' + seed + ':r' + round + ':' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
-  const url = base + '/?bench=' + encodeURIComponent(scenario) + '&seed=' + seed + '&bench-quality=' + quality + '&bench-token=' + encodeURIComponent(token)
+  const url = base + '/?bench=' + encodeURIComponent(scenario) + '&seed=' + seed + '&bench-quality=' + quality + (fx ? '&fx=' + encodeURIComponent(fx) : '') + '&bench-token=' + encodeURIComponent(token)
   const t0 = Date.now()
   let result = null
   // Diagnostic timeline: sample the heartbeat (page rAF activity) + page clock
   // every second while the scenario runs. Reveals where wall time goes.
   let stopTl = false
-  const tl = (async () => {
+  const _tl = (async () => {
     let lastHb = null
     while (!result && !stopTl) {
       await new Promise((r) => setTimeout(r, 1000))

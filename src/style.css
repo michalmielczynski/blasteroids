@@ -65,31 +65,10 @@ h1 {
   position: relative;
 }
 
-/* CRT scanline overlay for retro feel */
-#scene-container::after {
-  content: '';
-  position: absolute;
-  top: 0; left: 0; right: 0; bottom: 0;
-  pointer-events: none;
-  background: repeating-linear-gradient(
-    to bottom,
-    transparent 0px,
-    transparent 2px,
-    rgba(0, 0, 0, 0.08) 2px,
-    rgba(0, 0, 0, 0.08) 4px
-  );
-  z-index: 5;
-}
-
-/* Subtle vignette */
-#scene-container::before {
-  content: '';
-  position: absolute;
-  top: 0; left: 0; right: 0; bottom: 0;
-  pointer-events: none;
-  background: radial-gradient(ellipse at center, transparent 50%, rgba(0, 0, 0, 0.3) 100%);
-  z-index: 6;
-}
+/* Scanlines and vignette used to live here as two CSS pseudo-elements. They are
+   now drawn by the CRT pass in systems/PostProcessing.ts, which knows the real
+   device-pixel size (a fixed 2px CSS period is one device pixel at DPR 2, so
+   half the screen got no scanline) and can react to impacts. */
 
 #scene-container canvas {
   display: block;
