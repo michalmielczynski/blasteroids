@@ -42,6 +42,39 @@ const BLOOM_PRESETS: Record<'standard' | 'performance', BloomPreset> = {
   performance: { strength: 0.75, radius: 0.5, threshold: 0.66, bufferScale: 0.5 },
 }
 
+/** Linear luminance every bullet is pushed to — clears both preset thresholds. */
+const BLOOM_TARGET_LUMINANCE = 0.8
+
+/**
+ * Rec.709 luminance of a hex colour, in the linear space the bloom pass reads.
+ *
+ * `LuminosityHighPassShader` gates the glow on `luminance(texel)`, which weights
+ * green at 0.7152 and blue at 0.0722. A saturated colour made of the two cheap
+ * channels is therefore dark to the pass no matter how bright it looks: pure
+ * magenta (0xff00ff) lands at 0.285 against a 0.62 threshold, so a rapid-fire
+ * tracer glowed less than a dim grey hull plate and lost its halo entirely.
+ */
+export function linearLuminance(hex: number): number {
+  const channel = (shift: number) => {
+    const srgb = ((hex >> shift) & 0xff) / 255
+    return srgb <= 0.04045 ? srgb / 12.92 : Math.pow((srgb + 0.055) / 1.055, 2.4)
+  }
+  return 0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+/**
+ * `emissiveIntensity` that lifts a colour over the bloom threshold.
+ *
+ * The composer target is HalfFloat, so an intensity above 1 is real HDR head-
+ * room and not clipping. Floored at 1 so already-bright colours (yellow, cyan,
+ * green) are left exactly as they were; capped at 3.5 so a pure red — the one
+ * colour in the palette whose only lit channel weighs 0.2126 — still clears the
+ * 0.66 `performance` threshold without blowing out the whole screen.
+ */
+export function bloomEmissiveCompensation(hex: number): number {
+  return Math.min(3.5, Math.max(1, BLOOM_TARGET_LUMINANCE / linearLuminance(hex)))
+}
+
 // ── CRT pass ─────────────────────────────────────────────────────
 // Replaces the two CSS pseudo-elements on #scene-container (static scanlines at
 // a fixed 2 px period and a fixed vignette). On a 2× display the CSS period is

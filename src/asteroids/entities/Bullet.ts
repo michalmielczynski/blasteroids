@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { Entity, type EntityType } from './Entity'
 import type { ParticleSystem } from '../systems/ParticleSystem'
+import { bloomEmissiveCompensation } from '../systems/PostProcessing'
 
 // One unit sphere shared by every bullet: each shot only scales its mesh, and
 // the pool can grow to hundreds of instances, so paying the geometry + GPU
@@ -31,6 +32,14 @@ export class Bullet extends Entity {
   // identical configuration, so they all share one compiled shader program.
   private material!: THREE.MeshPhongMaterial
   private isLongRange: boolean = false
+  /**
+   * Emissive multiplier for this bullet's colour, so a magenta or red tracer
+   * clears the bloom threshold the way a yellow one does (see
+   * `bloomEmissiveCompensation`). The lifetime fade scales THIS, not 1.0, so
+   * every colour dims by the same fraction instead of falling out of the glow
+   * at a different point in its flight.
+   */
+  private baseEmissive: number = 1
 
   constructor() {
     super()
@@ -72,6 +81,9 @@ export class Bullet extends Entity {
 
     this.radius = this.initialSize
 
+    // Recomputed per shot: the colour changes with every weapon power-up.
+    this.baseEmissive = bloomEmissiveCompensation(color)
+
     // Set velocity based on rotation
     this.velocity.x = Math.sin(-rotation) * this.speed
     this.velocity.y = Math.cos(-rotation) * this.speed
@@ -82,7 +94,7 @@ export class Bullet extends Entity {
       const material = this.material
       material.color.setHex(color)
       material.emissive.setHex(color)
-      material.emissiveIntensity = 1.0
+      material.emissiveIntensity = this.baseEmissive
       material.opacity = 1.0
       this.mesh.position.copy(this.position)
     }
@@ -110,7 +122,7 @@ export class Bullet extends Entity {
     this.material = new THREE.MeshPhongMaterial({
       color: color,
       emissive: color,
-      emissiveIntensity: 1.0,
+      emissiveIntensity: this.baseEmissive,
       transparent: true,
       opacity: 1.0
     })
@@ -137,9 +149,10 @@ export class Bullet extends Entity {
     this.mesh.scale.set(currentSize, currentSize, currentSize)
 
     // Fade brightness and opacity over lifetime
-    // Start bright (1.0) and fade to dim (0.2)
+    // Start bright (1.0) and fade to dim (0.2), scaled by the colour's bloom
+    // compensation so the halo fades with the tracer instead of snapping off.
     const brightness = 1.0 - (lifetimeRatio * 0.8)
-    this.material.emissiveIntensity = brightness
+    this.material.emissiveIntensity = brightness * this.baseEmissive
     this.material.opacity = brightness
 
     // Create bullet trail effect periodically (less frequently as bullet ages)
