@@ -26,27 +26,7 @@ import { LensingPass } from './LensingPass'
 
 export type FXQuality = 'off' | 'standard' | 'performance'
 
-/**
- * Objects that carry this layer participate in bloom. Everything does by
- * default; the player's bullets are opted out (see addBloomExclusion) because
- * a bloomed tracer is a smear that hides exactly what it is about to hit.
- */
-export const BLOOM_LAYER = 1
-
-/**
- * Objects kept out of the bloom halo, shared module-wide so an entity can opt
- * itself out without the game wiring a reference through. A Set, because the
- * same pooled bullet is fired thousands of times and must register once.
- */
-export const bloomExclusions = new Set<THREE.Object3D>()
-
-export function excludeFromBloom(object: THREE.Object3D): void {
-  bloomExclusions.add(object)
-}
-
 interface BloomPreset {
-  /** Fraction of the nominal bloom strength. */
-  scale: number
   strength: number
   radius: number
   threshold: number
@@ -58,10 +38,8 @@ const BLOOM_PRESETS: Record<'standard' | 'performance', BloomPreset> = {
   // Threshold sits above the lit hull colours (Phong/Standard diffuse tops out
   // around 0.5 here) and below the emissive/additive neon, so the glow lands on
   // the things the game already marks as bright without a second scene render.
-  // scale trims the bloom input before the blur, so it dims the halo without
-  // touching the threshold (which decides what glows at all).
-  standard: { scale: 1, strength: 0.9, radius: 0.55, threshold: 0.62, bufferScale: 1 },
-  performance: { scale: 1, strength: 0.75, radius: 0.5, threshold: 0.66, bufferScale: 0.5 },
+  standard: { strength: 0.9, radius: 0.55, threshold: 0.62, bufferScale: 1 },
+  performance: { strength: 0.75, radius: 0.5, threshold: 0.66, bufferScale: 0.5 },
 }
 
 // ── CRT pass ─────────────────────────────────────────────────────
@@ -131,12 +109,6 @@ export class PostProcessing {
   private bloomPass: UnrealBloomPass | null = null
   private crtPass: ShaderPass | null = null
   private lensingPass: LensingPass | null = null
-
-  /** Selective bloom: a second render of the scene with the excluded objects hidden. */
-  private bloomRT: THREE.WebGLRenderTarget | null = null
-  private bloomCamera: THREE.Camera | null = null
-  /** Kept so the composite can be repointed when the exclusion set empties. */
-  private bloomInputPass: ShaderPass | null = null
   private quality: FXQuality = 'standard'
   private pulse = 0
   private pulseDecay = 0
@@ -187,14 +159,6 @@ export class PostProcessing {
     this.pulse = Math.min(1, this.pulse + amount)
   }
 
-  /**
-   * Keep an object out of the bloom halo. It still renders normally — only the
-   * glow pass skips it. Cheap: one visibility flag flipped twice per frame.
-   */
-  public addBloomExclusion(object: THREE.Object3D): void {
-    excludeFromBloom(object)
-  }
-
   public render(deltaTime: number): void {
     if (!this.composer) {
       this.renderer.render(this.scene, this.camera)
@@ -216,47 +180,7 @@ export class PostProcessing {
     // offset has to be refreshed every frame or the bend sits off the hole.
     this.lensingPass?.setCamera(this.camera.position.x, this.camera.position.y)
 
-    this.renderBloomPass()
     this.composer.render(deltaTime)
-  }
-
-  /**
-   * Renders the bloom-only view (everything except the excluded objects) into
-   * its own target, which the composite pass adds onto the scene. Runs on a
-   * cloned camera so hiding objects here cannot touch the real one.
-   */
-  private renderBloomPass(): void {
-    if (!this.bloomRT || !this.bloomCamera) return
-
-    const live = [...bloomExclusions].filter((object) => object.visible)
-    const input = this.bloomInputPass
-    if (!input) return
-
-    if (live.length === 0) {
-      // Nothing to hide this frame: bloom straight off the scene pass and skip
-      // a whole extra render of the scene.
-      input.uniforms.uUseExclusion.value = 0
-      return
-    }
-
-    // Remember and restore visibility: a pooled bullet sitting in the exclusion
-    // set is normally hidden, and forcing it visible would draw it in the scene.
-    const previous: boolean[] = []
-    for (const object of live) {
-      previous.push(object.visible)
-      object.visible = false
-    }
-    this.renderer.setRenderTarget(this.bloomRT)
-    this.renderer.render(this.scene, this.bloomCamera)
-    this.renderer.setRenderTarget(null)
-    live.forEach((object, i) => {
-      object.visible = previous[i] ?? true
-    })
-
-    if (this.bloomRT.texture !== input.uniforms.tBloom.value) {
-      input.uniforms.tBloom.value = this.bloomRT.texture
-      input.uniforms.uUseExclusion.value = 1
-    }
   }
 
   /** CSS pixel size (same value passed to renderer.setSize). */
@@ -275,54 +199,12 @@ export class PostProcessing {
 
     const preset = BLOOM_PRESETS[this.quality]
 
-    // Second view of the scene for selective bloom. Same orthographic frustum,
-    // separate object so per-camera state (layers, matrices) stays ours.
-    this.bloomCamera = this.camera.clone()
-    this.bloomRT = new THREE.WebGLRenderTarget(1, 1, {
-      type: THREE.HalfFloatType,
-      depthBuffer: true,
-    })
-
     const composer = new EffectComposer(this.renderer)
     const dpr = this.renderer.getPixelRatio()
     composer.setPixelRatio(dpr * preset.bufferScale)
     composer.setSize(width, height)
 
-    const scenePass = new RenderPass(this.scene, this.camera)
-    composer.addPass(scenePass)
-
-    // Bloom input: the exclusion render when there is something to exclude,
-    // otherwise the scene pass itself (one full-screen render cheaper). The
-    // scene pass writes into the composer's read buffer, which arrives here as
-    // tDiffuse, so switching the source is one uniform, not a texture swap.
-    const bloomInput = new ShaderPass({
-      uniforms: {
-        tDiffuse: { value: null as THREE.Texture | null },
-        tBloom: { value: this.bloomRT.texture },
-        uUseExclusion: { value: 0 },
-        uScale: { value: preset.scale },
-      },
-      vertexShader: /* glsl */ `
-        varying vec2 vUv;
-        void main() {
-          vUv = uv;
-          gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
-        }
-      `,
-      fragmentShader: /* glsl */ `
-        uniform sampler2D tDiffuse;
-        uniform sampler2D tBloom;
-        uniform float uUseExclusion;
-        uniform float uScale;
-        varying vec2 vUv;
-        void main() {
-          vec3 src = mix(texture2D(tDiffuse, vUv).rgb, texture2D(tBloom, vUv).rgb, uUseExclusion);
-          gl_FragColor = vec4(src * uScale, 1.0);
-        }
-      `,
-    })
-    this.bloomInputPass = bloomInput
-    composer.addPass(bloomInput)
+    composer.addPass(new RenderPass(this.scene, this.camera))
 
     this.bloomPass = new UnrealBloomPass(
       new THREE.Vector2(width * dpr * preset.bufferScale, height * dpr * preset.bufferScale),
@@ -344,7 +226,6 @@ export class PostProcessing {
     this.lensingPass = new LensingPass()
     composer.addPass(this.lensingPass)
     this.updateLensExtent()
-    this.resizeBloomTarget(width, height)
 
     this.composer = composer
     this.updateResolutionUniform()
@@ -366,12 +247,6 @@ export class PostProcessing {
     this.lensingPass?.setHoles(holes)
   }
 
-  private resizeBloomTarget(width: number, height: number): void {
-    if (!this.bloomRT) return
-    const dpr = this.renderer.getPixelRatio()
-    this.bloomRT.setSize(Math.max(1, Math.floor(width * dpr)), Math.max(1, Math.floor(height * dpr)))
-  }
-
   /** The CRT pass measures scanlines in device pixels, so it needs the buffer size. */
   private updateResolutionUniform(): void {
     if (!this.crtPass || !this.composer) return
@@ -386,10 +261,6 @@ export class PostProcessing {
     this.bloomPass = null
     this.crtPass = null
     this.lensingPass = null
-    this.bloomRT?.dispose()
-    this.bloomRT = null
-    this.bloomCamera = null
-    this.bloomInputPass = null
   }
 
   public dispose(): void {

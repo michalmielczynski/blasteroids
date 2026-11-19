@@ -7,7 +7,7 @@ import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js'
  * A black hole here is a dark sphere with two glowing tori, which reads as "a
  * purple donut" rather than as something that bends space. This pass warps the
  * finished image around each hole: the background is sampled from further out,
- * so stars, the nebula and rocks all appear dragged toward the horizon, and the
+ * so stars and rocks all appear dragged toward the horizon, and the
  * area inside the horizon is pulled from so far away that it smears into the
  * hole. That is the one effect that makes a black hole feel like a black hole.
  *

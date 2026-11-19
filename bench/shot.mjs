@@ -27,7 +27,7 @@
 //   --flash-ms=MS                   seconds after firing the flash to capture
 //   --dom-shot                      capture with page.screenshot() (includes the
 //                                   DOM HUD) instead of reading the GL canvas
-//   --effect=flash|boom|blackhole|bullet   arm an effect and capture it in ONE page
+//   --effect=flash|boom|blackhole     arm an effect and capture it in ONE page
 //                                    evaluate: at ~8 fps every extra puppeteer
 //                                    round-trip costs a frame, and effects decay
 //                                    in real time
@@ -148,7 +148,6 @@ try {
       const g = window.__game
       const canvas = g.renderer.domElement
       const gl = g.renderer.getContext()
-      let diag = ''
       const frames = (n) =>
         new Promise((res) => {
           let seen = 0
@@ -162,12 +161,6 @@ try {
         g.particleSystem.createExplosion(at(-4.5, 2.5), 0xff6600, 40)
         g.particleSystem.createExplosion(at(3.5, 0), 0x00ffff, 12)
         g.particleSystem.createExplosion(at(-1, -4), 0xff00ff, 3)
-      } else if (kind === 'bullet') {
-        // Player tracers must stay sharp: bloom on a tracer hides what it hits.
-        g.ship.shoot()
-        g.ship.shoot()
-        const ex = window.__bloomExclusions
-        diag = `bloomExclusions=${ex ? ex.size : 'brak'} bullets=${g.bullets.length}`
       } else if (kind === 'blackhole') {
         g.spawnBlackHole()
         const hole = g.blackholes[g.blackholes.length - 1]
@@ -182,9 +175,8 @@ try {
       let bin = ''
       const chunk = 0x8000
       for (let i = 0; i < buf.length; i += chunk) bin += String.fromCharCode.apply(null, buf.subarray(i, i + chunk))
-      return { w, h, data: btoa(bin), diag }
+      return { w, h, data: btoa(bin) }
     }, String(args.effect))
-    if (shot.diag) console.error(shot.diag)
     writeFrame(out, shot)
   } else {
   for (let i = 0; i < shots; i++) {

@@ -1,7 +1,6 @@
 import * as THREE from 'three'
 import { Entity, type EntityType } from './Entity'
 import { Bullet } from './Bullet'
-import { excludeFromBloom } from '../systems/PostProcessing'
 import type { ShipInput } from '../systems/Input'
 import { ParticleSystem } from '../systems/ParticleSystem'
 import { SoundManager } from '../systems/SoundManager'
@@ -31,7 +30,6 @@ export interface ActivePowerUpView {
 export class Ship extends Entity {
   private baseAcceleration: number = 8.0
   private acceleration: number = 8.0
-  private rotationSpeed = 5.5 // kept for tuning parity; the shield rings spin from userData.rotationSpeed
   private rotationAcceleration: number = 22.0 // How fast rotation accelerates (reduced from 25.0)
   private maxRotationSpeed: number = 3.0 // Max rotation speed (radians/sec) - reduced from 4.0 for precision
   private rotationDamping: number = 0.88 // How quickly rotation slows down - increased from 0.92 for faster stops
@@ -77,21 +75,11 @@ export class Ship extends Entity {
   // pool has not been wired yet). Removes per-shot SphereGeometry/material
   // allocation and scene-graph dispose churn.
   private createBullet(position: THREE.Vector3, rotation: number, color: number, longRangeLevel: number, customSpeed: number | undefined, rangeBuildups: number, firepowerBuildups: number): Bullet {
-    let bullet: Bullet
     if (this.bulletPool) {
-      bullet = this.bulletPool.acquire(position, rotation, color, longRangeLevel, customSpeed, rangeBuildups, firepowerBuildups)
-    } else {
-      bullet = new Bullet()
-      bullet.activate(position, rotation, color, longRangeLevel, customSpeed, rangeBuildups, firepowerBuildups)
+      return this.bulletPool.acquire(position, rotation, color, longRangeLevel, customSpeed, rangeBuildups, firepowerBuildups)
     }
-
-    // The player's own tracers stay out of the bloom halo: a bloomed bullet is
-    // a smear that hides exactly what it is about to hit. Enemy shots use a
-    // different path and keep their glow, because those are threats to read.
-    // Set-backed, so re-firing a pooled bullet costs one hash miss.
-    const mesh = bullet.getMesh()
-    if (mesh) excludeFromBloom(mesh)
-
+    const bullet = new Bullet()
+    bullet.activate(position, rotation, color, longRangeLevel, customSpeed, rangeBuildups, firepowerBuildups)
     return bullet
   }
 

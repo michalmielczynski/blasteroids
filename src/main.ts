@@ -1,7 +1,6 @@
 import './style.css'
 import { Game } from './asteroids/Game'
 import { LocalizationManager } from './systems/LocalizationManager'
-import { bloomExclusions } from './asteroids/systems/PostProcessing'
 
 // Initialize localization
 const i18n = new LocalizationManager()
@@ -37,11 +36,6 @@ if (sceneContainer) {
   // renderer.info (program count, draw calls) and drive spawn routines.
   if (new URLSearchParams(window.location.search).get('debug') === '1') {
     ;(window as unknown as { __game?: Game }).__game = game
-    // Bloom opt-outs, so a test can prove the player's tracers really are in
-    // the set that the glow pass skips.
-    // SAFETY: debug-only global; this is its only writer and the shape is read nowhere else.
-    const debugWindow = window as unknown as { __bloomExclusions?: Set<unknown> }
-    debugWindow.__bloomExclusions = bloomExclusions
   }
 
   // Handle hot module replacement
