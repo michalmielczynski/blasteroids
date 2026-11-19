@@ -101,11 +101,85 @@ const FLASH_FRAGMENT_SHADER = /* glsl */ `
 `
 
 /**
+ * Deep-space backdrop behind the starfield: two slow colour fields warped by
+ * domain-warped fbm, so it reads as gas rather than as a gradient. Drawn as one
+ * full-field quad, one draw call, no lights, no textures.
+ */
+const NEBULA_VERTEX_SHADER = /* glsl */ `
+  varying vec2 vWorld;
+  void main() {
+    vWorld = position.xy;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`
+
+const NEBULA_FRAGMENT_SHADER = /* glsl */ `
+  uniform float uTime;
+  uniform vec2 uParallax;
+  uniform float uIntensity;
+
+  varying vec2 vWorld;
+
+  float hash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+  }
+
+  float noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
+               mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x), u.y);
+  }
+
+  float fbm(vec2 p) {
+    float v = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 4; i++) {
+      v += a * noise(p);
+      p = p * 2.03 + vec2(11.3, 7.7);
+      a *= 0.5;
+    }
+    return v;
+  }
+
+  void main() {
+    vec2 p = vWorld * 0.045 + uParallax * 0.12;
+    float t = uTime * 0.008;
+
+    // Domain warp: sample the field at a point displaced by the field itself.
+    // Without it fbm looks like smoke; with it it looks like structure.
+    vec2 warp = vec2(fbm(p + vec2(t, -t)), fbm(p + vec2(4.7, 2.3) - t * 0.7)) - 0.5;
+    float n = fbm(p + warp * 1.6);
+    float ridged = 1.0 - abs(n * 2.0 - 1.0);
+    // A second, offset sample so the violet does not simply trace the teal
+    // clouds; without the offset the whole field ends up one hue.
+    float n2 = fbm(p * 0.7 + vec2(9.1, 3.3) - warp * 1.1);
+
+    vec3 deep = vec3(0.003, 0.004, 0.011);   // almost the void; the gas floats on it
+    vec3 violet = vec3(0.055, 0.016, 0.085);
+    vec3 teal = vec3(0.007, 0.042, 0.058);
+
+    vec3 col = deep;
+    // High thresholds on purpose: most of the screen must stay empty space, or
+    // the backdrop eats the contrast the rocks and neon need to be readable.
+    col = mix(col, violet, smoothstep(0.52, 0.92, n2) * 0.55);
+    col = mix(col, teal, smoothstep(0.62, 1.0, ridged) * 0.4);
+
+    gl_FragColor = vec4(col * uIntensity, 1.0);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+  }
+`
+
+/**
  * Manages visual effects: starfield parallax, screen flashes, and dynamic lighting.
  */
 export class VisualEffects {
   private starfield: THREE.Points | null = null
   private starMaterial: THREE.ShaderMaterial | null = null
+  private nebula: THREE.Mesh | null = null
+  private nebulaMaterial: THREE.ShaderMaterial | null = null
   private starUniforms!: {
     uTime: { value: number }
     uSpinTime: { value: number }
@@ -154,7 +228,39 @@ export class VisualEffects {
     this.playfieldWidthRef = playfieldWidth
     this.playfieldHeightRef = playfieldHeight
     this.createFlashOverlay()
+    this.addNebula()
     this.addStarfield()
+  }
+
+  // ── Nebula backdrop ──────────────────────────────────
+
+  /**
+   * One quad behind every star layer. Opaque, so it also replaces the flat
+   * scene.background colour; it is drawn first because transparent objects are
+   * sorted far-to-near and this sits deepest.
+   */
+  private addNebula(): void {
+    this.nebulaMaterial = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uParallax: { value: new THREE.Vector2() },
+        uIntensity: { value: 1 },
+      },
+      vertexShader: NEBULA_VERTEX_SHADER,
+      fragmentShader: NEBULA_FRAGMENT_SHADER,
+      depthWrite: false,
+      depthTest: false,
+    })
+
+    const geometry = new THREE.PlaneGeometry(400, 400)
+    this.nebula = new THREE.Mesh(geometry, this.nebulaMaterial)
+    this.nebula.position.z = -6 // behind the deepest star layer (z = -4)
+    // Opaque objects are sorted front-to-back, and with depthTest off the last
+    // one drawn wins the pixel: pin the backdrop to the front of the queue so
+    // rocks and the ship always land on top of it.
+    this.nebula.renderOrder = -10
+    this.nebula.matrixAutoUpdate = false
+    this.sceneRef.add(this.nebula)
   }
 
   // ── Flash overlay setup ────────────────────────────────────────
@@ -267,7 +373,6 @@ export class VisualEffects {
   /** Update starfield parallax and twinkling each frame. */
   public updateStarfield(deltaTime: number): void {
     if (!this.starMaterial) return
-
     const uniforms = this.starUniforms
     const shipVelocity = this.shipRef.getVelocity()
 
@@ -280,6 +385,14 @@ export class VisualEffects {
     uniforms.uTime.value = performance.now() / 1000
     // Switch the field from the flat initial 0.8 opacity to twinkling.
     uniforms.uTwinkle.value = 1
+
+    if (this.nebulaMaterial) {
+      const nu = this.nebulaMaterial.uniforms
+      nu.uTime.value = uniforms.uTime.value
+      // Drifts at a fraction of the nearest star layer: the backdrop has to stay
+      // behind the parallax, not join it.
+      nu.uParallax.value.copy(parallax)
+    }
   }
 
   // ── Screen flash ───────────────────────────────────────────────
@@ -379,6 +492,13 @@ export class VisualEffects {
       this.starMaterial?.dispose()
       this.starfield = null
       this.starMaterial = null
+    }
+    if (this.nebula) {
+      this.sceneRef.remove(this.nebula)
+      this.nebula.geometry.dispose()
+      this.nebulaMaterial?.dispose()
+      this.nebula = null
+      this.nebulaMaterial = null
     }
     this.sceneRef.remove(this.flashOverlay)
     this.flashOverlay.geometry.dispose()
