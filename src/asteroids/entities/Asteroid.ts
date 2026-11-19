@@ -18,14 +18,117 @@ const WAVE_PALETTES = [
   { base: 0x7A6A7A, emissive: 0x442244 }, // Wave 10+: Dusky Magenta
 ] as const
 
-// Asteroid silhouette is fully determined by (geometryType, size, wave-scale bucket).
-// Caching shareable BufferGeometries removes per-spawn CPU tessellation + GPU uploads.
+// Asteroid silhouette is fully determined by (geometryType, size, wave-scale
+// bucket, variant). Caching shareable BufferGeometries removes per-spawn CPU
+// tessellation + GPU uploads.
 const GEOMETRY_CACHE = new Map<string, THREE.BufferGeometry>()
+
+// Number of baked silhouettes per (type, size, wave) bucket. Each one is a
+// separate cached geometry, so this multiplies the cache size, not the per-frame cost.
+const SHAPE_VARIANTS = 5
+
+/**
+ * Integer lattice hash -> [-1, 1]. Deterministic in (i, j, k, seed), which is
+ * what keeps a displaced polyhedron welded: three's polyhedron geometries are
+ * non-indexed, so the same corner appears in several triangles and must get
+ * the same offset every time.
+ */
+function latticeHash(i: number, j: number, k: number, seed: number): number {
+  let n = (Math.imul(i, 374761393) + Math.imul(j, 668265263) + Math.imul(k, 1274126177) + Math.imul(seed, 1442695041)) | 0
+  n = Math.imul(n ^ (n >>> 13), 1274126177)
+  n ^= n >>> 16
+  return (n >>> 0) / 2147483647 - 1
+}
+
+/** Trilinear value noise on an integer lattice, smoothstep-faded between cells. */
+function valueNoise(x: number, y: number, z: number, seed: number): number {
+  const xi = Math.floor(x)
+  const yi = Math.floor(y)
+  const zi = Math.floor(z)
+  const xf = x - xi
+  const yf = y - yi
+  const zf = z - zi
+  const u = xf * xf * (3 - 2 * xf)
+  const v = yf * yf * (3 - 2 * yf)
+  const w = zf * zf * (3 - 2 * zf)
+
+  const c000 = latticeHash(xi, yi, zi, seed)
+  const c100 = latticeHash(xi + 1, yi, zi, seed)
+  const c010 = latticeHash(xi, yi + 1, zi, seed)
+  const c110 = latticeHash(xi + 1, yi + 1, zi, seed)
+  const c001 = latticeHash(xi, yi, zi + 1, seed)
+  const c101 = latticeHash(xi + 1, yi, zi + 1, seed)
+  const c011 = latticeHash(xi, yi + 1, zi + 1, seed)
+  const c111 = latticeHash(xi + 1, yi + 1, zi + 1, seed)
+
+  const x00 = c000 + (c100 - c000) * u
+  const x10 = c010 + (c110 - c010) * u
+  const x01 = c001 + (c101 - c001) * u
+  const x11 = c011 + (c111 - c011) * u
+  const y0 = x00 + (x10 - x00) * v
+  const y1 = x01 + (x11 - x01) * v
+  return y0 + (y1 - y0) * w
+}
+
+/**
+ * Carves the low-poly primitives into rocky silhouettes and grimes the surface.
+ * Runs once per cache key (a few hundred vertices), never per frame.
+ *
+ * Displacement is radial and noise-driven; the per-instance non-uniform scale
+ * in createMesh() stays, because noise alone still reads as a sphere.
+ */
+function displaceAsteroid(geometry: THREE.BufferGeometry, radius: number, seed: number): void {
+  const position = geometry.getAttribute('position') as THREE.BufferAttribute
+  const xyz = new THREE.Vector3()
+
+  // Two octaves: broad lumps first, then a finer crackle on top.
+  const amp1 = 0.24
+  const amp2 = 0.09
+
+  for (let i = 0; i < position.count; i++) {
+    xyz.fromBufferAttribute(position, i)
+    const len = xyz.length()
+    if (len < 1e-6) continue
+    const nx = xyz.x / len
+    const ny = xyz.y / len
+    const nz = xyz.z / len
+
+    // Noise is sampled on a unit sphere, so every size bucket and radius gets
+    // the same silhouette shape instead of a stretched version of it.
+    const lump = valueNoise(nx * 2.1 + 11, ny * 2.1 + 11, nz * 2.1 + 11, seed)
+    const crackle = valueNoise(nx * 5.7 - 3, ny * 5.7 - 3, nz * 5.7 - 3, seed + 977)
+    const offset = 1 + lump * amp1 + crackle * amp2
+
+    position.setXYZ(i, nx * len * offset, ny * len * offset, nz * len * offset)
+  }
+
+  position.needsUpdate = true
+
+  // Flat shading reads the face normal off the triangle, but the material still
+  // asks for a normal attribute — recompute it from the displaced positions.
+  geometry.computeVertexNormals()
+
+  // Per-facet albedo: flat shading shows one value per triangle, so jittering
+  // whole facets (not single vertices) gives a speckled rock instead of noise.
+  const facets = Math.floor(position.count / 3)
+  const colors = new Float32Array(position.count * 3)
+  for (let f = 0; f < facets; f++) {
+    const tint = 1 + valueNoise(f * 1.7, f * 0.9, f * 2.3, seed + 313) * 0.16
+    for (let v = 0; v < 3; v++) {
+      const c = (f * 3 + v) * 3
+      colors[c] = tint
+      colors[c + 1] = tint
+      colors[c + 2] = tint
+    }
+  }
+  geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+}
 
 function getAsteroidGeometry(
   geometryType: number,
   radius: number,
-  cacheKey: string
+  cacheKey: string,
+  seed: number
 ): THREE.BufferGeometry {
   const cached = GEOMETRY_CACHE.get(cacheKey)
   if (cached) return cached
@@ -45,6 +148,8 @@ function getAsteroidGeometry(
       geometry = new THREE.SphereGeometry(radius, 12, 9)
       break
   }
+
+  displaceAsteroid(geometry, radius, seed)
   GEOMETRY_CACHE.set(cacheKey, geometry)
   return geometry
 }
@@ -181,15 +286,17 @@ export class Asteroid extends Entity {
     // Create visual variety through geometry choice and scaling
     const geometryType = Math.floor(Math.random() * 4)
 
-    // Geometry is identical for (type, size, effective wave) - share cached instances.
+    // Geometry is identical for (type, size, effective wave, variant) - share
+    // cached instances. The variant keeps two rocks of the same kind from being
+    // mirror-image clones without adding any per-spawn work.
     const effectiveWave = Math.min(1 + Math.floor(this.wave / 2), 11)
+    const variant = Math.floor(Math.random() * SHAPE_VARIANTS)
     const geometry = getAsteroidGeometry(
       geometryType,
       this.radius,
-      `${geometryType}:${this.size}:${effectiveWave}`
+      `${geometryType}:${this.size}:${effectiveWave}:${variant}`,
+      (geometryType * 7919 + variant * 104729 + effectiveWave * 15485863) | 0
     )
-
-    // No vertex distortion - keep it clean and solid!
 
     // Select palette based on wave (cycle through if wave > 10)
     const paletteIndex = Math.min(this.wave - 1, WAVE_PALETTES.length - 1)
@@ -223,6 +330,7 @@ export class Asteroid extends Entity {
       roughness: 0.85 + Math.random() * 0.15, // Very rough surface (0.85-1.0)
       metalness: 0.1 + Math.random() * 0.25, // Slightly metallic minerals (0.1-0.35)
       flatShading: true, // Angular, faceted look
+      vertexColors: true, // Per-facet albedo baked into the cached geometry
     })
 
     this.mesh = new THREE.Mesh(geometry, this.material)
