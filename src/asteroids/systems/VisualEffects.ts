@@ -156,15 +156,22 @@ const NEBULA_FRAGMENT_SHADER = /* glsl */ `
     // clouds; without the offset the whole field ends up one hue.
     float n2 = fbm(p * 0.7 + vec2(9.1, 3.3) - warp * 1.1);
 
-    vec3 deep = vec3(0.003, 0.004, 0.011);   // almost the void; the gas floats on it
+    vec3 deep = vec3(0.0);                     // the void is genuinely off, see the clip below
     vec3 violet = vec3(0.055, 0.016, 0.085);
     vec3 teal = vec3(0.007, 0.042, 0.058);
 
     vec3 col = deep;
-    // High thresholds on purpose: most of the screen must stay empty space, or
-    // the backdrop eats the contrast the rocks and neon need to be readable.
-    col = mix(col, violet, smoothstep(0.52, 0.92, n2) * 0.55);
-    col = mix(col, teal, smoothstep(0.62, 1.0, ridged) * 0.4);
+    // Thresholds from the measured percentiles of the field as actually seen
+    // through the frustum (p ∈ [-0.9, 0.9]): n sits at p50≈0.37 / p90≈0.51 /
+    // max≈0.58, n2 at p50≈0.55 / p90≈0.64 / max≈0.71. Guessing here is how the
+    // first attempts ended up either all-cloud or all-black.
+    col = mix(col, violet, smoothstep(0.585, 0.645, n2) * 0.6);
+    col = mix(col, teal, smoothstep(0.49, 0.545, n) * 0.45);
+
+    // OLED black: the smoothstep bands already return exactly zero below their
+    // edge, so this only has to crush the float-noise residue under them — a
+    // large clip here would eat the clouds themselves, as the first attempt did.
+    col = max(vec3(0.0), col - vec3(0.0012, 0.0014, 0.0017)) * 1.15;
 
     gl_FragColor = vec4(col * uIntensity, 1.0);
     #include <tonemapping_fragment>

@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { Entity, type EntityType } from './Entity'
 import { Bullet } from './Bullet'
+import { excludeFromBloom } from '../systems/PostProcessing'
 import type { ShipInput } from '../systems/Input'
 import { ParticleSystem } from '../systems/ParticleSystem'
 import { SoundManager } from '../systems/SoundManager'
@@ -30,7 +31,7 @@ export interface ActivePowerUpView {
 export class Ship extends Entity {
   private baseAcceleration: number = 8.0
   private acceleration: number = 8.0
-  private rotationSpeed: number = 5.5
+  private rotationSpeed = 5.5 // kept for tuning parity; the shield rings spin from userData.rotationSpeed
   private rotationAcceleration: number = 22.0 // How fast rotation accelerates (reduced from 25.0)
   private maxRotationSpeed: number = 3.0 // Max rotation speed (radians/sec) - reduced from 4.0 for precision
   private rotationDamping: number = 0.88 // How quickly rotation slows down - increased from 0.92 for faster stops
@@ -76,11 +77,21 @@ export class Ship extends Entity {
   // pool has not been wired yet). Removes per-shot SphereGeometry/material
   // allocation and scene-graph dispose churn.
   private createBullet(position: THREE.Vector3, rotation: number, color: number, longRangeLevel: number, customSpeed: number | undefined, rangeBuildups: number, firepowerBuildups: number): Bullet {
+    let bullet: Bullet
     if (this.bulletPool) {
-      return this.bulletPool.acquire(position, rotation, color, longRangeLevel, customSpeed, rangeBuildups, firepowerBuildups)
+      bullet = this.bulletPool.acquire(position, rotation, color, longRangeLevel, customSpeed, rangeBuildups, firepowerBuildups)
+    } else {
+      bullet = new Bullet()
+      bullet.activate(position, rotation, color, longRangeLevel, customSpeed, rangeBuildups, firepowerBuildups)
     }
-    const bullet = new Bullet()
-    bullet.activate(position, rotation, color, longRangeLevel, customSpeed, rangeBuildups, firepowerBuildups)
+
+    // The player's own tracers stay out of the bloom halo: a bloomed bullet is
+    // a smear that hides exactly what it is about to hit. Enemy shots use a
+    // different path and keep their glow, because those are threats to read.
+    // Set-backed, so re-firing a pooled bullet costs one hash miss.
+    const mesh = bullet.getMesh()
+    if (mesh) excludeFromBloom(mesh)
+
     return bullet
   }
 
@@ -179,10 +190,10 @@ export class Ship extends Entity {
     // Create multiple circular glow layers for soft, rounded holy glow effect
     // Similar to: text-shadow: 0 0 20px rgba(...,0.8), 0 0 40px rgba(...,0.6), 0 0 60px rgba(...,0.4)
     const glowLayers = [
-      { radius: 0.9, baseOpacity: 0.175 },  // Inner glow - brightest (50% more subtle)
-      { radius: 1.2, baseOpacity: 0.11 },   // Middle glow (50% more subtle)
-      { radius: 1.5, baseOpacity: 0.07 },   // Outer glow (50% more subtle)
-      { radius: 1.8, baseOpacity: 0.04 }    // Far outer glow - softest (50% more subtle)
+      { radius: 0.9, baseOpacity: 0.09 },   // Inner glow - brightest (halved again: bloom, not the mesh, should carry the glow)
+      { radius: 1.2, baseOpacity: 0.055 },  // Middle glow
+      { radius: 1.5, baseOpacity: 0.035 },  // Outer glow
+      { radius: 1.8, baseOpacity: 0.02 }    // Far outer glow - softest
     ]
 
     glowLayers.forEach((layer, index) => {
@@ -485,7 +496,7 @@ export class Ship extends Entity {
     
     // Handle thrust (forward movement)
     this.isThrusting = false
-    let isBraking = false
+    // Braking is expressed purely as extra friction below; no flag is needed.
 
     if (input.isPressed('ArrowUp') && !this.isFrozenThrust) {
       this.isThrusting = true
@@ -523,7 +534,6 @@ export class Ship extends Entity {
       }
     } else if (input.isPressed('ArrowDown') && !this.isFrozenThrust) {
       // Brake - apply strong friction
-      isBraking = true
       this.velocity.multiplyScalar(0.90) // Strong brake
 
       // Stop completely when very slow
@@ -865,7 +875,7 @@ export class Ship extends Entity {
     }
   }
 
-  public activateTimedShield(duration: number, hits: number, scene: THREE.Scene): void {
+  public activateTimedShield(duration: number, _hits: number, scene: THREE.Scene): void {
     const existing = this.activePowerUps.get('shield')
 
     // Add 3 hits to existing shield, or start with 3 hits
@@ -906,7 +916,7 @@ export class Ship extends Entity {
     this.scoreMultiplier = Math.min(1 + newLevel, 6)
   }
 
-  public activateRotatingWeapon(duration: number, scene: THREE.Scene, armCount: number = 3): void {
+  public activateRotatingWeapon(_duration: number, scene: THREE.Scene, _armCount: number = 3): void {
     const existing = this.activePowerUps.get('rotatingWeapon')
     const newLevel = existing ? Math.min(existing.level + 1, 4) : 1 // Cap at level 4
 
@@ -1192,7 +1202,7 @@ export class Ship extends Entity {
     if (this.mesh instanceof THREE.Mesh) {
       const material = this.mesh.material as THREE.MeshPhongMaterial
       material.emissive.setHex(glowColor)
-      material.emissiveIntensity = this.shipGlowIntensity * 0.3 // Subtle glow, max 0.3
+      material.emissiveIntensity = this.shipGlowIntensity * 0.15 // Subtle glow, max 0.15 (halved: bloom carries the ship now)
     }
 
     // Update dynamic point light based on buildups and active power-ups
