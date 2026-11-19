@@ -27,7 +27,7 @@
 //   --flash-ms=MS                   seconds after firing the flash to capture
 //   --dom-shot                      capture with page.screenshot() (includes the
 //                                   DOM HUD) instead of reading the GL canvas
-//   --effect=flash|boom              arm an effect and capture it in ONE page
+//   --effect=flash|boom|blackhole     arm an effect and capture it in ONE page
 //                                    evaluate: at ~8 fps every extra puppeteer
 //                                    round-trip costs a frame, and effects decay
 //                                    in real time
@@ -161,6 +161,11 @@ try {
         g.particleSystem.createExplosion(at(-4.5, 2.5), 0xff6600, 40)
         g.particleSystem.createExplosion(at(3.5, 0), 0x00ffff, 12)
         g.particleSystem.createExplosion(at(-1, -4), 0xff00ff, 3)
+      } else if (kind === 'blackhole') {
+        g.spawnBlackHole()
+        const hole = g.blackholes[g.blackholes.length - 1]
+        // THREE is bundled, not global in the page — borrow a Vector3 from the game.
+        if (hole) hole.setPosition(at(0, 0))
       }
       await frames(2)
       const w = canvas.width

@@ -4,6 +4,7 @@ import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js'
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js'
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js'
+import { LensingPass } from './LensingPass'
 
 /**
  * Post-processing chain for the game.
@@ -107,6 +108,7 @@ export class PostProcessing {
   private composer: EffectComposer | null = null
   private bloomPass: UnrealBloomPass | null = null
   private crtPass: ShaderPass | null = null
+  private lensingPass: LensingPass | null = null
   private quality: FXQuality = 'standard'
   private pulse = 0
   private pulseDecay = 0
@@ -174,6 +176,10 @@ export class PostProcessing {
       this.crtPass.uniforms.uTime.value = performance.now() / 1000
     }
 
+    // The lens works in world units, and the camera chases the ship, so its
+    // offset has to be refreshed every frame or the bend sits off the hole.
+    this.lensingPass?.setCamera(this.camera.position.x, this.camera.position.y)
+
     this.composer.render(deltaTime)
   }
 
@@ -182,6 +188,7 @@ export class PostProcessing {
     if (!this.composer) return
     this.composer.setSize(width, height)
     this.updateResolutionUniform()
+    this.updateLensExtent()
   }
 
   private build(width: number, height: number): void {
@@ -213,8 +220,30 @@ export class PostProcessing {
     this.crtPass.enabled = this.crtEnabled
     composer.addPass(this.crtPass)
 
+    // Black-hole light bending. Last, because it warps the finished image and
+    // must not have scanlines dragged around with it.
+    this.lensingPass = new LensingPass()
+    composer.addPass(this.lensingPass)
+    this.updateLensExtent()
+
     this.composer = composer
     this.updateResolutionUniform()
+  }
+
+  /** The lens works in world units; the orthographic frustum gives the scale. */
+  private updateLensExtent(): void {
+    if (!this.lensingPass) return
+    const cam = this.camera as THREE.OrthographicCamera
+    if (cam.isOrthographicCamera !== true) return
+    this.lensingPass.setWorldExtent(cam.right - cam.left, cam.top - cam.bottom)
+  }
+
+  /**
+   * World-space black holes to bend light around this frame. Cheap when the
+   * list is empty: the pass disables itself.
+   */
+  public setLensingHoles(holes: readonly { x: number; y: number; radius: number }[]): void {
+    this.lensingPass?.setHoles(holes)
   }
 
   /** The CRT pass measures scanlines in device pixels, so it needs the buffer size. */
@@ -230,6 +259,7 @@ export class PostProcessing {
     this.composer = null
     this.bloomPass = null
     this.crtPass = null
+    this.lensingPass = null
   }
 
   public dispose(): void {

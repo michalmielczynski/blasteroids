@@ -230,6 +230,30 @@ export class Game {
 
   /** Slow-motion window opened by the hits that should land (see systems/HitStop). */
   private hitStop = new HitStop()
+
+  /** Reusable lensing input: one slot per possible black hole, never reallocated. */
+  private readonly lensHoles = Array.from({ length: 4 }, () => ({ x: 0, y: 0, radius: 0 }))
+
+  /**
+   * Fills the reusable lens list with the active black holes (radius 0 marks a
+   * slot unused, which is what switches the pass off), so a frame without holes
+   * allocates nothing.
+   */
+  private collectLensingHoles(): { x: number; y: number; radius: number }[] {
+    const count = Math.min(this.blackholes.length, this.lensHoles.length)
+    for (let i = 0; i < this.lensHoles.length; i++) {
+      const slot = this.lensHoles[i]!
+      if (i >= count) {
+        slot.radius = 0
+        continue
+      }
+      const p = this.blackholes[i]!.getPosition()
+      slot.x = p.x
+      slot.y = p.y
+      slot.radius = 1.6 // visual event horizon (core sphere is 1.2, rings reach 3.0)
+    }
+    return this.lensHoles
+  }
   private cachedBlackHolePullForce: THREE.Vector3 = new THREE.Vector3()
 
   // Cached HUD power-up snapshot. ship.getActivePowerUps() allocates a Map plus
@@ -1548,6 +1572,7 @@ export class Game {
       const frameDelta = this.prevFrameNow
         ? Math.min((frameNow - this.prevFrameNow) / 1000, 0.1)
         : 1 / 60
+      this.postFX.setLensingHoles(this.collectLensingHoles())
       this.postFX.render(frameDelta)
     }
     const renderMs = prof ? performance.now() - renderStart : 0
