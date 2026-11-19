@@ -323,7 +323,12 @@ export class Game {
     this.renderer = new THREE.WebGLRenderer({
       antialias: !benchLowQuality,
       alpha: false,
-      powerPreference: 'high-performance'
+      powerPreference: 'high-performance',
+      // ?debug=1: keep the backbuffer so a screenshot harness can read the canvas
+      // with toDataURL(). Headless Chromium's page.screenshot() under SwiftShader
+      // hands back a frame from an unknown point in the past — it lagged the game
+      // by up to a second, which made every timed visual check lie.
+      preserveDrawingBuffer: this.debugPerfEnabled,
     })
     this.renderer.setSize(container.clientWidth, container.clientHeight)
     // Cap pixel ratio for better performance on high-DPI displays

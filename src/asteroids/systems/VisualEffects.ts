@@ -57,6 +57,50 @@ const STARFIELD_FRAGMENT_SHADER = /* glsl */ `
 `
 
 /**
+ * Screen flash: a full-screen additive burst centred on the event, with a ring
+ * running ahead of the light. The old version was a flat white quad fading
+ * linearly, which read as "the monitor went off" rather than as a blast.
+ */
+const FLASH_PLANE_SIZE = 100
+
+const FLASH_VERTEX_SHADER = /* glsl */ `
+  varying vec2 vWorld;
+  void main() {
+    // The plane never moves and sits at the world origin, so its local xy is
+    // already world xy — no modelMatrix needed.
+    vWorld = position.xy;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`
+
+const FLASH_FRAGMENT_SHADER = /* glsl */ `
+  uniform vec3 uColor;
+  uniform float uIntensity;  // 0 when inactive
+  uniform vec2 uOrigin;      // world xy the burst grows from
+  uniform float uProgress;   // 0..1 over the flash lifetime
+  uniform float uRadius;     // leading edge of the shock, world units
+
+  varying vec2 vWorld;
+
+  void main() {
+    float d = length(vWorld - uOrigin);
+
+    // Radial falloff: the hit itself is bright, the rest of the screen only
+    // lifts a little instead of going uniformly white.
+    float core = exp(-d * 0.16);
+
+    // A wavefront sweeping outward, dying as it reaches the edges of the field.
+    float ring = exp(-abs(d - uRadius) * 1.1) * (1.0 - uProgress);
+
+    float a = uIntensity * (core * 0.7 + ring * 0.55);
+    if (a <= 0.002) discard;
+    // Additive blending multiplies the source by its own alpha, so writing the
+    // alpha into rgb as well would square the falloff and leave the blast dim.
+    gl_FragColor = vec4(uColor * a, 1.0);
+  }
+`
+
+/**
  * Manages visual effects: starfield parallax, screen flashes, and dynamic lighting.
  */
 export class VisualEffects {
@@ -69,7 +113,7 @@ export class VisualEffects {
     uTwinkle: { value: number }
   }
   private flashOverlay!: THREE.Mesh
-  private flashOverlayMaterial!: THREE.MeshBasicMaterial
+  private flashOverlayMaterial!: THREE.ShaderMaterial
   private flashActive: boolean = false
   private flashStartTime: number = 0
   private flashDuration: number = 0
@@ -116,13 +160,22 @@ export class VisualEffects {
   // ── Flash overlay setup ────────────────────────────────────────
 
   private createFlashOverlay(): void {
-    const flashGeometry = new THREE.PlaneGeometry(100, 100)
-    this.flashOverlayMaterial = new THREE.MeshBasicMaterial({
-      color: 0xffffff,
+    const flashGeometry = new THREE.PlaneGeometry(FLASH_PLANE_SIZE, FLASH_PLANE_SIZE)
+    this.flashOverlayMaterial = new THREE.ShaderMaterial({
+      uniforms: {
+        uColor: { value: new THREE.Color(0xffffff) },
+        uIntensity: { value: 0 },
+        uOrigin: { value: new THREE.Vector2() },
+        uProgress: { value: 0 },
+        uRadius: { value: 0 },
+      },
+      vertexShader: FLASH_VERTEX_SHADER,
+      fragmentShader: FLASH_FRAGMENT_SHADER,
       transparent: true,
-      opacity: 0,
       depthTest: false,
-      depthWrite: false
+      depthWrite: false,
+      // Additive: the flash adds light over the scene instead of replacing it.
+      blending: THREE.AdditiveBlending,
     })
     this.flashOverlay = new THREE.Mesh(flashGeometry, this.flashOverlayMaterial)
     this.flashOverlay.position.z = 9 // In front of camera (camera is at z=10)
@@ -231,10 +284,19 @@ export class VisualEffects {
 
   // ── Screen flash ───────────────────────────────────────────────
 
-  /** Create a full-screen flash overlay effect for celebrations. */
-  public createScreenFlash(color: number = 0xffd700, duration: number = 0.8, maxOpacity: number = 0.6): void {
-    this.flashOverlayMaterial.color.setHex(color)
-    this.flashOverlayMaterial.opacity = maxOpacity
+  /**
+   * Full-screen additive flash. `origin` is the world position the burst grows
+   * from (default: the centre of the playfield).
+   */
+  public createScreenFlash(
+    color: number = 0xffd700,
+    duration: number = 0.8,
+    maxOpacity: number = 0.6,
+    origin?: THREE.Vector3
+  ): void {
+    this.flashOverlayMaterial.uniforms.uColor.value.setHex(color)
+    this.flashOverlayMaterial.uniforms.uOrigin.value.set(origin ? origin.x : 0, origin ? origin.y : 0)
+    this.flashOverlayMaterial.uniforms.uIntensity.value = maxOpacity
     this.flashOverlay.visible = true
     this.flashActive = true
     this.flashStartTime = performance.now()
@@ -248,17 +310,20 @@ export class VisualEffects {
 
     const elapsed = performance.now() - this.flashStartTime
     const progress = elapsed / this.flashDuration
+    const uniforms = this.flashOverlayMaterial.uniforms
 
     if (progress >= 1.0) {
       this.flashOverlay.visible = false
-      this.flashOverlayMaterial.opacity = 0
+      uniforms.uIntensity.value = 0
       this.flashActive = false
       return false
     }
 
-    // Fade out: opacity goes from maxOpacity to 0 (frame-rate independent,
-    // instead of compounding a per-frame multiplier)
-    this.flashOverlayMaterial.opacity = this.flashMaxOpacity * (1 - progress)
+    // Fast attack, exponential tail: a linear fade reads as a dimmer, not as a
+    // blast that the eye has already stopped seeing (frame-rate independent).
+    uniforms.uProgress.value = progress
+    uniforms.uIntensity.value = this.flashMaxOpacity * Math.pow(1 - progress, 2.2)
+    uniforms.uRadius.value = 2 + progress * Math.max(this.playfieldWidthRef, this.playfieldHeightRef) * 0.55
     return true
   }
 
@@ -278,16 +343,19 @@ export class VisualEffects {
     this.cameraControllerRef.addShake('explosion', 0.8)
 
     const bounds = getScreenBounds()
-    const corners = [
-      new THREE.Vector3(-bounds.width / 2, bounds.height / 2, 0),
-      new THREE.Vector3(bounds.width / 2, bounds.height / 2, 0),
-      new THREE.Vector3(-bounds.width / 2, -bounds.height / 2, 0),
-      new THREE.Vector3(bounds.width / 2, -bounds.height / 2, 0),
-    ]
+    const radius = Math.min(bounds.width, bounds.height) * 0.42
 
-    corners.forEach(corner => {
-      this.particleSystemRef.createExplosion(corner, 0xffd700, 30)
-    })
+    // One wave leaving the centre, not four independent corner pops: the eye
+    // follows a single expanding shape instead of four unrelated flashes.
+    const bursts = 10
+    for (let i = 0; i < bursts; i++) {
+      const angle = (i / bursts) * Math.PI * 2
+      this.particleSystemRef.createExplosion(
+        new THREE.Vector3(Math.cos(angle) * radius, Math.sin(angle) * radius, 0),
+        0xffd700,
+        6
+      )
+    }
 
     const t = this.i18nRef.getTranslations()
     this.hudRef.showPowerUpNotification(
