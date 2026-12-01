@@ -1,14 +1,16 @@
 import type { LocalizationManager } from '../../systems/LocalizationManager'
 
-// Pilot names are user input and are rendered inside innerHTML tables.
-// Only called on game over / Hall of Fame builds, never per frame.
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;')
+function makeEl<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  text: string,
+  style: string,
+  parent: ParentNode
+): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag)
+  if (style) el.setAttribute('style', style)
+  el.textContent = text
+  parent.appendChild(el)
+  return el
 }
 
 export class HUD {
@@ -317,36 +319,54 @@ export class HUD {
 
   public showGameOver(score: number, isHighScore: boolean = false, scores?: Array<{name: string, score: number, date: string}>) {
       const t = this.i18n.getTranslations()
-      let html = `${t.hud.gameOver}<br>`
-      if (isHighScore) {
-        html += `<span style="color: #ffd700; font-size: clamp(16px, 3vw, 24px);">${t.highscores.title}</span><br>`
+      const signature = [
+        t.hud.gameOver,
+        isHighScore ? t.highscores.title : '',
+        `${t.hud.finalScore}: ${score.toString().padStart(5, '0')}`,
+        scores ? scores.map(s => `${s.name}${s.score}`).join('|') : '',
+        t.hud.clickToRestart,
+      ].join('|')
+
+      // Two collision handlers can both reach game over in the same frame;
+      // re-building and re-binding the click handler is pure waste.
+      if (this.gameOverElement.style.display === 'block' && signature === this.lastGameOverHTML) {
+        return
       }
-      html += `${t.hud.finalScore}: ${score.toString().padStart(5, '0')}<br>`
+      this.lastGameOverHTML = signature
+      const el = this.gameOverElement
+      el.replaceChildren()
+
+      makeEl('div', t.hud.gameOver, '', el)
+      if (isHighScore) {
+        makeEl('span', t.highscores.title, 'color: #ffd700; font-size: clamp(16px, 3vw, 24px);', el)
+        el.appendChild(document.createElement('br'))
+      }
+      makeEl('div', `${t.hud.finalScore}: ${score.toString().padStart(5, '0')}`, '', el)
 
       // Hall of Fame table
       if (scores && scores.length > 0) {
         const medalEmojis = ['🥇', '🥈', '🥉']
-        html += `<span style="color: #ffd700; font-size: clamp(14px, 2.5vw, 20px); margin-top: clamp(10px, 2vh, 20px); display:inline-block;">${t.highscores.hallOfFame}</span><br>`
-        html += `<table style="margin-top: 8px; font-family: 'Orbitron', sans-serif; font-size: clamp(10px, 2vw, 14px); border-collapse: collapse;">`
+        makeEl('span', t.highscores.hallOfFame, 'color: #ffd700; font-size: clamp(14px, 2.5vw, 20px); margin-top: clamp(10px, 2vh, 20px); display:inline-block;', el)
+        el.appendChild(document.createElement('br'))
+        const table = document.createElement('table')
+        table.setAttribute('style', "margin-top: 8px; font-family: 'Orbitron', sans-serif; font-size: clamp(10px, 2vw, 14px); border-collapse: collapse;")
         for (let i = 0; i < scores.length; i++) {
           const s = scores[i]
           const rankLabel = i < 3 ? medalEmojis[i] : `${i + 1}`
           const color = i === 0 ? '#ffd700' : i === 1 ? '#c0c0c0' : i === 2 ? '#cd7f32' : '#ffffff'
-          html += `<tr style="color: ${color};"><td style="padding: 2px 12px 2px 4px; text-align:center;">${rankLabel}</td><td style="padding: 2px 8px;">${escapeHtml(s.name)}</td><td style="padding: 2px 4px 2px 8px; text-align:right;">${s.score.toString().padStart(5, '0')}</td></tr>`
+          const tr = document.createElement('tr')
+          tr.setAttribute('style', `color: ${color};`)
+          const td1 = makeEl('td', rankLabel, 'padding: 2px 12px 2px 4px; text-align:center;', tr)
+          const td2 = makeEl('td', s.name, 'padding: 2px 8px;', tr)
+          const td3 = makeEl('td', s.score.toString().padStart(5, '0'), 'padding: 2px 4px 2px 8px; text-align:right;', tr)
+          table.appendChild(tr)
         }
-        html += `</table>`
+        el.appendChild(table)
       }
 
-      html += `<span style="font-size: clamp(16px, 3vw, 24px); margin-top: clamp(10px, 2vh, 20px); display:inline-block;">${t.hud.clickToRestart}</span>`
-      // Two collision handlers can both reach game over in the same frame;
-      // re-parsing the table and re-binding the click handler is pure waste.
-      if (this.gameOverElement.style.display === 'block' && html === this.lastGameOverHTML) {
-        return
-      }
-      this.lastGameOverHTML = html
-      this.gameOverElement.innerHTML = html
-      this.gameOverElement.style.display = 'block'
-      this.gameOverElement.style.cursor = 'pointer'
+      makeEl('span', t.hud.clickToRestart, 'font-size: clamp(16px, 3vw, 24px); margin-top: clamp(10px, 2vh, 20px); display:inline-block;', el)
+      el.style.display = 'block'
+      el.style.cursor = 'pointer'
       this.gameOverShown = true
 
       // Remove any existing click listeners to avoid duplicates
@@ -388,17 +408,20 @@ export class HUD {
     if (!el || scores.length === 0) return
 
     const medalEmojis = ['🥇', '🥈', '🥉']
-    let rows = ''
-    for (let i = 0; i < scores.length; i++) {
-      const s = scores[i]
-      const rankLabel = i < 3 ? medalEmojis[i] : `${i + 1}`
-      const color = i === 0 ? '#ffd700' : i === 1 ? '#c0c0c0' : i === 2 ? '#cd7f32' : '#ffffff'
-      rows += `<tr style="color: ${color};"><td style="padding: 6px 20px 6px 8px; text-align:center;">${rankLabel}</td><td style="padding: 6px 14px;">${escapeHtml(s.name)}</td><td style="padding: 6px 8px 6px 14px; text-align:right;">${s.score.toString().padStart(5, '0')}</td></tr>`
-    }
-
     const tbody = el.querySelector('.hof-full-table tbody') as HTMLElement | null
     if (tbody) {
-      tbody.innerHTML = rows
+      tbody.replaceChildren()
+      for (let i = 0; i < scores.length; i++) {
+        const s = scores[i]
+        const rankLabel = i < 3 ? medalEmojis[i] : `${i + 1}`
+        const color = i === 0 ? '#ffd700' : i === 1 ? '#c0c0c0' : i === 2 ? '#cd7f32' : '#ffffff'
+        const tr = document.createElement('tr')
+        tr.setAttribute('style', `color: ${color};`)
+        makeEl('td', rankLabel, 'padding: 6px 20px 6px 8px; text-align:center;', tr)
+        makeEl('td', s.name, 'padding: 6px 14px;', tr)
+        makeEl('td', s.score.toString().padStart(5, '0'), 'padding: 6px 8px 6px 14px; text-align:right;', tr)
+        tbody.appendChild(tr)
+      }
     }
     el.classList.add('visible')
   }
@@ -572,7 +595,7 @@ export class HUD {
 
     if (effects.size === 0) {
       if (this.lastEffectsHTML !== '') {
-        this.activeEffectsElement.innerHTML = ''
+        this.activeEffectsElement.replaceChildren()
         this.lastEffectsHTML = ''
       }
       this.lastEffectsSize = 0
@@ -587,7 +610,7 @@ export class HUD {
     this.lastEffectsBuild = now
     this.lastEffectsSize = effects.size
 
-    let html = ''
+    const rows: { color: string, label: string }[] = []
     effects.forEach((effect, type) => {
       const remaining = Math.ceil(effect.remaining)
       const percent = Math.max(0, Math.min(100, effect.data?.percent || 100)) // Clamp to 0-100
@@ -596,30 +619,34 @@ export class HUD {
 
       switch (type) {
         case 'rapidFire':
-          html += `<div style="color: #ff00ff; margin-bottom: 5px;">⚡ ${t.activeEffects.rapidFire}: [${bar}] ${remaining}${t.time.seconds}</div>`
+          rows.push({ color: '#ff00ff', label: `⚡ ${t.activeEffects.rapidFire}: [${bar}] ${remaining}${t.time.seconds}` })
           break
         case 'spreadShot':
-          html += `<div style="color: #00ff00; margin-bottom: 5px;">🔫 ${t.activeEffects.spreadShot}: [${bar}] ${remaining}${t.time.seconds}</div>`
+          rows.push({ color: '#00ff00', label: `🔫 ${t.activeEffects.spreadShot}: [${bar}] ${remaining}${t.time.seconds}` })
           break
         case 'longRange':
-          html += `<div style="color: #ff8800; margin-bottom: 5px;">🎯 ${t.activeEffects.longRange}: [${bar}] ${remaining}${t.time.seconds}</div>`
+          rows.push({ color: '#ff8800', label: `🎯 ${t.activeEffects.longRange}: [${bar}] ${remaining}${t.time.seconds}` })
           break
         case 'shield':
           const hits = effect.data?.hits || 0
-          html += `<div style="color: #00ffff; margin-bottom: 5px;">🛡️ ${t.activeEffects.shield}: [${bar}] ${remaining}${t.time.seconds} (${hits} ${t.activeEffects.hits})</div>`
+          rows.push({ color: '#00ffff', label: `🛡️ ${t.activeEffects.shield}: [${bar}] ${remaining}${t.time.seconds} (${hits} ${t.activeEffects.hits})` })
           break
         case 'laser':
-          html += `<div style="color: #00ffff; margin-bottom: 5px;">⚡ ${t.activeEffects.laser}: [${bar}] ${remaining}${t.time.seconds}</div>`
+          rows.push({ color: '#00ffff', label: `⚡ ${t.activeEffects.laser}: [${bar}] ${remaining}${t.time.seconds}` })
           break
         case 'scoreMultiplier':
-          html += `<div style="color: #ffd700; margin-bottom: 5px;">★ ${t.activeEffects.scoreMultiplier}: [${bar}] ${remaining}${t.time.seconds}</div>`
+          rows.push({ color: '#ffd700', label: `★ ${t.activeEffects.scoreMultiplier}: [${bar}] ${remaining}${t.time.seconds}` })
           break
       }
     })
 
+    const html = rows.map(r => `${r.color}|${r.label}`).join('|')
     // Write only when the string changes (ceil(remaining) / bar update ~1Hz)
     if (html !== this.lastEffectsHTML) {
-      this.activeEffectsElement.innerHTML = html
+      this.activeEffectsElement.replaceChildren()
+      for (const row of rows) {
+        makeEl('div', row.label, `color: ${row.color}; margin-bottom: 5px;`, this.activeEffectsElement)
+      }
       this.lastEffectsHTML = html
     }
   }
