@@ -40,10 +40,11 @@ const STARFIELD_VERTEX_SHADER = /* glsl */ `
     // A few device pixels with a smooth falloff changes coverage continuously.
     gl_PointSize = max(2.0, aSize * 2.2) * uPixelRatio;
 
-    // The original twinkle, restored: the perceived flicker was point-grid
-    // aliasing (fixed above with the soft sprite), not this oscillation.
-    float twinkle = sin(uTime * 3.0 + aPhase) * 0.5 + 0.5;
-    vAlpha = mix(0.8, 0.5 + twinkle * 0.4, uTwinkle);
+    // Gentle per-star shimmer: a slow, individually-tuned breath. A single
+    // rate would read as a metronomic pulse; aSpeed spread spreads phases so
+    // no two stars blink together, and the amplitude stays small.
+    float twinkle = sin(uTime * (0.55 + aSpeed * 0.7) + aPhase) * 0.5 + 0.5;
+    vAlpha = mix(0.8, 0.45 + twinkle * 0.55, uTwinkle);
     vColor = aColor;
   }
 `
@@ -292,9 +293,7 @@ export class VisualEffects {
     parallax.x -= shipVelocity.x * deltaTime * 0.15
     parallax.y -= shipVelocity.y * deltaTime * 0.15
     uniforms.uSpinTime.value += deltaTime
-    // uTime/uTwinkle are no longer read by the shader (steady-alpha stars);
-    // kept in the uniform block so the buffer layout and this hot path stay
-    // untouched.
+    // uTime/uTwinkle drive the gentle twinkle (0.58–1.0 alpha slowly breathing).
     uniforms.uTime.value = performance.now() / 1000
     uniforms.uTwinkle.value = 1
   }
