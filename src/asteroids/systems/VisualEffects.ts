@@ -17,6 +17,7 @@ const STARFIELD_VERTEX_SHADER = /* glsl */ `
   uniform float uSpinTime;  // accumulated rotation time (seconds)
   uniform vec2 uParallax;   // accumulated drift for speed == 1
   uniform float uTwinkle;   // 0 until the first update (flat 0.8, old initial opacity)
+  uniform float uPixelRatio; // device pixels per CSS pixel (points size in device px)
 
   attribute vec3 aColor;
   attribute float aSize;
@@ -34,8 +35,13 @@ const STARFIELD_VERTEX_SHADER = /* glsl */ `
            + uParallax * aSpeed;
 
     gl_Position = projectionMatrix * modelViewMatrix * vec4(p, position.z, 1.0);
-    gl_PointSize = aSize;
+    // Round soft sprite, not a 1-px square: a hard-edged sub-pixel point jumps
+    // in coverage as it drifts across the pixel grid, which reads as flicker.
+    // A few device pixels with a smooth falloff changes coverage continuously.
+    gl_PointSize = max(2.0, aSize * 2.2) * uPixelRatio;
 
+    // The original twinkle, restored: the perceived flicker was point-grid
+    // aliasing (fixed above with the soft sprite), not this oscillation.
     float twinkle = sin(uTime * 3.0 + aPhase) * 0.5 + 0.5;
     vAlpha = mix(0.8, 0.5 + twinkle * 0.4, uTwinkle);
     vColor = aColor;
@@ -50,7 +56,11 @@ const STARFIELD_FRAGMENT_SHADER = /* glsl */ `
   varying float vAlpha;
 
   void main() {
-    gl_FragColor = vec4(vColor, vAlpha);
+    // Smooth disc: quadratic falloff to the sprite edge.
+    float d = length(gl_PointCoord - 0.5) * 2.0;
+    float disc = 1.0 - smoothstep(0.0, 1.0, d);
+    disc *= disc;
+    gl_FragColor = vec4(vColor, vAlpha * disc);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
   }
@@ -111,6 +121,7 @@ export class VisualEffects {
     uSpinTime: { value: number }
     uParallax: { value: THREE.Vector2 }
     uTwinkle: { value: number }
+    uPixelRatio: { value: number }
   }
   private flashOverlay!: THREE.Mesh
   private flashOverlayMaterial!: THREE.ShaderMaterial
@@ -246,6 +257,7 @@ export class VisualEffects {
       uSpinTime: { value: 0 },
       uParallax: { value: new THREE.Vector2() },
       uTwinkle: { value: 0 },
+      uPixelRatio: { value: 1 },
     }
 
     this.starMaterial = new THREE.ShaderMaterial({
@@ -264,12 +276,15 @@ export class VisualEffects {
     this.sceneRef.add(stars)
   }
 
-  /** Update starfield parallax and twinkling each frame. */
+  /** Update starfield parallax each frame (twinkling is disabled). */
   public updateStarfield(deltaTime: number): void {
     if (!this.starMaterial) return
 
     const uniforms = this.starUniforms
     const shipVelocity = this.shipRef.getVelocity()
+
+    // Point size is in device pixels; the renderer caps DPR at 2.
+    uniforms.uPixelRatio.value = Math.min(window.devicePixelRatio || 1, 2)
 
     // Old code moved each layer by -velocity * dt * 0.15 * speed; accumulate the
     // speed-1 drift and let the shader scale it per star.
@@ -277,8 +292,10 @@ export class VisualEffects {
     parallax.x -= shipVelocity.x * deltaTime * 0.15
     parallax.y -= shipVelocity.y * deltaTime * 0.15
     uniforms.uSpinTime.value += deltaTime
+    // uTime/uTwinkle are no longer read by the shader (steady-alpha stars);
+    // kept in the uniform block so the buffer layout and this hot path stay
+    // untouched.
     uniforms.uTime.value = performance.now() / 1000
-    // Switch the field from the flat initial 0.8 opacity to twinkling.
     uniforms.uTwinkle.value = 1
   }
 

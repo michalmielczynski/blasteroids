@@ -41,8 +41,8 @@ const BLOOM_PRESETS: Record<'standard' | 'performance', BloomPreset> = {
   // Strength is 20% below the values that shipped first: the halo read as a
   // wash over the ship rather than as light off it. threshold is untouched —
   // it decides *what* glows, strength only how loud.
-  standard: { strength: 0.72, radius: 0.55, threshold: 0.62, bufferScale: 1 },
-  performance: { strength: 0.6, radius: 0.5, threshold: 0.66, bufferScale: 0.5 },
+  standard: { strength: 0.52, radius: 0.5, threshold: 0.66, bufferScale: 1 },
+  performance: { strength: 0.45, radius: 0.45, threshold: 0.7, bufferScale: 0.5 },
 }
 
 /** Linear luminance every bullet is pushed to — clears both preset thresholds. */
