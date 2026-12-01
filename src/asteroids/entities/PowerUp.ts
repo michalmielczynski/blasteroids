@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import { Entity, type EntityType } from './Entity'
 
-export type PowerUpType = 'rapid' | 'spread' | 'bomb' | 'shield' | 'life' | 'scoreMultiplier' | 'longRange' | 'rotatingWeapon' | 'homingMissiles' | 'blackhole'
+export type PowerUpType = 'rapid' | 'spread' | 'bomb' | 'shield' | 'life' | 'scoreMultiplier' | 'longRange' | 'rotatingWeapon' | 'homingMissiles' | 'blackhole' | 'laser'
 
 // The ring is identical for every power-up - build it once, share the geometry.
 const RING_GEOMETRY = new THREE.RingGeometry(0.6, 0.65, 32)
@@ -141,6 +141,16 @@ function buildPowerUpVisual(type: PowerUpType): PowerUpVisual {
         emissive: 0xff0033,
         emissiveIntensity: 0.8,
         shininess: 100
+      })
+      break
+    case 'laser':
+      // Laser - bright cyan energy lance (elongated crystal, no cap at tip)
+      geometry = new THREE.OctahedronGeometry(0.32, 0)
+      material = new THREE.MeshPhongMaterial({
+        color: 0x00ffff,
+        emissive: 0x00ffff,
+        emissiveIntensity: 0.85,
+        shininess: 120
       })
       break
     case 'blackhole':

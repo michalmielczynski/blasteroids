@@ -17,7 +17,6 @@ export class SoundManager {
   private musicGain: GainNode;
   private sfxGain: GainNode;
   private pannerNode: StereoPannerNode | null = null;
-  private sounds: Map<string, AudioBuffer> = new Map();
   private activeSources: Set<AudioBufferSourceNode | OscillatorNode> = new Set();
   private backgroundMusic: HTMLAudioElement | null = null;
   private backgroundMusicSource: MediaElementAudioSourceNode | null = null;
@@ -724,6 +723,155 @@ export class SoundManager {
     g.setTargetAtTime(0, now + 0.15, 0.05);
   }
 
+  // Small upgrade pickup: quick, light blip
+  public playPowerUpSmall(): void {
+    if (this.audioContext.state === 'suspended') {
+      this.audioContext.resume();
+    }
+    if (!this.hasVoiceBudget(64) || !this.canPlay('powerUpSmall', 0.05)) {
+      return;
+    }
+    const now = this.audioContext.currentTime;
+    const duration = 0.18;
+    const osc = this.audioContext.createOscillator();
+    const gainNode = this.audioContext.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(1318.5, now); // E6
+    osc.frequency.exponentialRampToValueAtTime(1568.0, now + duration);
+    gainNode.gain.setValueAtTime(0, now);
+    gainNode.gain.linearRampToValueAtTime(0.18, now + 0.02);
+    gainNode.gain.exponentialRampToValueAtTime(0.001, now + duration);
+    osc.connect(gainNode);
+    gainNode.connect(this.sfxGain);
+    osc.start(now);
+    osc.stop(now + duration);
+    this.trackVoice(osc);
+  }
+
+  // Big power-up (extra weapon / shield / life / effect): layered fanfare
+  public playPowerUpBig(): void {
+    if (this.audioContext.state === 'suspended') {
+      this.audioContext.resume();
+    }
+    if (!this.hasVoiceBudget(64) || !this.canPlay('powerUpBig', 0.09)) {
+      return;
+    }
+    const now = this.audioContext.currentTime;
+    const duration = 0.55;
+    const notes = [523.25, 659.25, 783.99, 1046.5]; // C5 E5 G5 C6
+    notes.forEach((freq, i) => {
+      const osc = this.audioContext.createOscillator();
+      const gainNode = this.audioContext.createGain();
+      const t = now + i * 0.06;
+      osc.type = 'triangle';
+      osc.frequency.value = freq;
+      gainNode.gain.setValueAtTime(0, t);
+      gainNode.gain.linearRampToValueAtTime(0.14, t + 0.02);
+      gainNode.gain.exponentialRampToValueAtTime(0.001, t + duration);
+      osc.connect(gainNode);
+      gainNode.connect(this.sfxGain);
+      osc.start(t);
+      osc.stop(t + duration);
+      this.trackVoice(osc);
+    });
+  }
+
+  // Distinct enemy-death blast: metallic scatter over a crunchy noise burst
+  public playAlienExplosion(): void {
+    if (this.audioContext.state === 'suspended') {
+      this.audioContext.resume();
+    }
+    if (!this.hasVoiceBudget(64) || !this.canPlay('alienExplosion', 0.05)) {
+      return;
+    }
+    const now = this.audioContext.currentTime;
+    const duration = 0.65;
+    // Noise crack - the "crunch"
+    const noiseBuffer = this.createNoiseBuffer(duration);
+    const noiseSource = this.audioContext.createBufferSource();
+    noiseSource.buffer = noiseBuffer;
+    noiseSource.playbackRate.value = 0.85 + Math.random() * 0.25;
+    const noiseFilter = this.audioContext.createBiquadFilter();
+    noiseFilter.type = 'bandpass';
+    noiseFilter.frequency.setValueAtTime(2800, now);
+    noiseFilter.frequency.exponentialRampToValueAtTime(160, now + duration);
+    noiseFilter.Q.value = 1.2;
+    const noiseGain = this.audioContext.createGain();
+    noiseGain.gain.setValueAtTime(0.42, now);
+    noiseGain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+    noiseSource.connect(noiseFilter);
+    noiseFilter.connect(noiseGain);
+    noiseGain.connect(this.sfxGain);
+    noiseSource.start(now);
+    noiseSource.stop(now + duration);
+    this.trackVoice(noiseSource);
+    // Metallic scatter over it - warbly square + FM-ish detune
+    const osc1 = this.audioContext.createOscillator();
+    const osc2 = this.audioContext.createOscillator();
+    const lfo = this.audioContext.createOscillator();
+    const lfoGain = this.audioContext.createGain();
+    const gainNode = this.audioContext.createGain();
+    const filter = this.audioContext.createBiquadFilter();
+    osc1.type = 'square';
+    osc2.type = 'sawtooth';
+    osc1.frequency.setValueAtTime(1150 + Math.random() * 180, now);
+    osc2.frequency.setValueAtTime(1710 + Math.random() * 260, now);
+    osc1.frequency.exponentialRampToValueAtTime(170, now + duration);
+    osc2.frequency.exponentialRampToValueAtTime(230, now + duration);
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(5200, now);
+    filter.frequency.exponentialRampToValueAtTime(220, now + duration);
+    filter.Q.value = 4;
+    // Glitchy wobble: fast LFO bending the scatter up (the "alien screech")
+    lfo.type = 'square';
+    lfo.frequency.value = 34 + Math.random() * 18;
+    lfoGain.gain.value = 520;
+    lfo.connect(lfoGain);
+    lfoGain.connect(osc1.frequency);
+    gainNode.gain.setValueAtTime(0.3, now);
+    gainNode.gain.exponentialRampToValueAtTime(0.001, now + duration);
+    osc1.connect(filter);
+    osc2.connect(filter);
+    filter.connect(gainNode);
+    gainNode.connect(this.sfxGain);
+    osc1.start(now);
+    osc2.start(now);
+    lfo.start(now);
+    osc1.stop(now + duration);
+    osc2.stop(now + duration);
+    lfo.stop(now + duration);
+    this.trackVoice(osc1);
+    this.trackVoice(osc2);
+    this.trackVoice(lfo);
+    // Low sub thump under everything
+    const sub = this.audioContext.createOscillator();
+    const subGain = this.audioContext.createGain();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(96, now);
+    sub.frequency.exponentialRampToValueAtTime(34, now + duration);
+    subGain.gain.setValueAtTime(0.36, now);
+    subGain.gain.exponentialRampToValueAtTime(0.001, now + duration * 0.8);
+    sub.connect(subGain);
+    subGain.connect(this.sfxGain);
+    sub.start(now);
+    sub.stop(now + duration);
+    this.trackVoice(sub);
+    // Trigger zap - quick chirp that snaps into the tail (hive-rupture edge)
+    const zap = this.audioContext.createOscillator();
+    const zapGain = this.audioContext.createGain();
+    zap.type = 'sine';
+    zap.frequency.setValueAtTime(2400, now);
+    zap.frequency.exponentialRampToValueAtTime(3600, now + 0.09);
+    zap.frequency.exponentialRampToValueAtTime(180, now + 0.3);
+    zapGain.gain.setValueAtTime(0.12, now);
+    zapGain.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
+    zap.connect(zapGain);
+    zapGain.connect(this.sfxGain);
+    zap.start(now);
+    zap.stop(now + 0.34);
+    this.trackVoice(zap);
+  }
+
   // Play sweet "ding" sound when power-up appears
   // Each power-up type has a unique frequency/character
   public playPowerUpAppear(powerUpType?: string): void {
@@ -968,6 +1116,67 @@ export class SoundManager {
     osc1.stop(now + duration);
     osc2.stop(now + duration);
 
+    this.trackVoice(osc1);
+    this.trackVoice(osc2);
+  }
+
+  // Subtle repelling-shield shimmer - soft airy push, no thud
+  public playShieldRepel(): void {
+    if (this.audioContext.state === 'suspended') {
+      this.audioContext.resume();
+    }
+    if (!this.hasVoiceBudget(64) || !this.canPlay('shieldRepel', 0.09)) {
+      return;
+    }
+    const now = this.audioContext.currentTime;
+    const duration = 0.18;
+    const osc = this.audioContext.createOscillator();
+    const gainNode = this.audioContext.createGain();
+    const filter = this.audioContext.createBiquadFilter();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(540, now);
+    osc.frequency.exponentialRampToValueAtTime(760, now + duration);
+    filter.type = 'bandpass';
+    filter.frequency.value = 900;
+    filter.Q.value = 4;
+    gainNode.gain.setValueAtTime(0.0001, now);
+    gainNode.gain.linearRampToValueAtTime(0.06, now + 0.02);
+    gainNode.gain.exponentialRampToValueAtTime(0.001, now + duration);
+    osc.connect(filter);
+    filter.connect(gainNode);
+    gainNode.connect(this.sfxGain);
+    osc.start(now);
+    osc.stop(now + duration);
+    this.trackVoice(osc);
+  }
+
+  // Sharp metallic chime when a weapon arm lands
+  public playWeaponArmHit(): void {
+    if (this.audioContext.state === 'suspended') {
+      this.audioContext.resume();
+    }
+    if (!this.hasVoiceBudget(64) || !this.canPlay('weaponArmHit', 0.06)) {
+      return;
+    }
+    const now = this.audioContext.currentTime;
+    const duration = 0.14;
+    const osc1 = this.audioContext.createOscillator();
+    const osc2 = this.audioContext.createOscillator();
+    const gainNode = this.audioContext.createGain();
+    osc1.type = 'triangle';
+    osc2.type = 'sine';
+    osc1.frequency.setValueAtTime(880, now);
+    osc2.frequency.setValueAtTime(1320, now);
+    osc1.frequency.exponentialRampToValueAtTime(420, now + duration);
+    gainNode.gain.setValueAtTime(0.16, now);
+    gainNode.gain.exponentialRampToValueAtTime(0.001, now + duration);
+    osc1.connect(gainNode);
+    osc2.connect(gainNode);
+    gainNode.connect(this.sfxGain);
+    osc1.start(now);
+    osc2.start(now);
+    osc1.stop(now + duration);
+    osc2.stop(now + duration);
     this.trackVoice(osc1);
     this.trackVoice(osc2);
   }
@@ -1444,6 +1653,35 @@ export class SoundManager {
     sparkleOsc.stop(now + duration);
 
     this.trackVoice(sparkleOsc);
+  }
+
+  // Sharp laser-beam charge/discharge - clean and instant
+  public playLaserBeam(): void {
+    if (this.audioContext.state === 'suspended') {
+      this.audioContext.resume();
+    }
+    if (!this.hasVoiceBudget(64) || !this.canPlay('laserBeam', 0.07)) {
+      return;
+    }
+    const now = this.audioContext.currentTime;
+    const duration = 0.16;
+    const osc = this.audioContext.createOscillator();
+    const gainNode = this.audioContext.createGain();
+    const filter = this.audioContext.createBiquadFilter();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(1400, now);
+    osc.frequency.exponentialRampToValueAtTime(220, now + duration);
+    filter.type = 'bandpass';
+    filter.frequency.value = 2600;
+    filter.Q.value = 2.5;
+    gainNode.gain.setValueAtTime(0.12, now);
+    gainNode.gain.exponentialRampToValueAtTime(0.001, now + duration);
+    osc.connect(filter);
+    filter.connect(gainNode);
+    gainNode.connect(this.sfxGain);
+    osc.start(now);
+    osc.stop(now + duration);
+    this.trackVoice(osc);
   }
 
   // Play triumphant level-up sound - celebratory fanfare for wave progression
@@ -2053,7 +2291,7 @@ export class SoundManager {
         this.thrustVoice.gain.gain.cancelScheduledValues(0);
         this.thrustVoice.gain.gain.value = 0;
         this.thrustVoice.source.stop();
-      } catch (e) {
+      } catch {
         // Source might already be stopped
       }
       this.thrustVoice = null;
@@ -2063,7 +2301,7 @@ export class SoundManager {
     this.activeSources.forEach(source => {
       try {
         source.stop();
-      } catch (e) {
+      } catch {
         // Source might already be stopped
       }
     });
@@ -2092,6 +2330,9 @@ export class SoundManager {
     switch (soundName) {
       case 'explosion':
         this.playExplosion(size);
+        break
+      case 'alienExplosion':
+        this.playAlienExplosion();
         break
       case 'impact':
         this.playAsteroidCollision(undefined, size);

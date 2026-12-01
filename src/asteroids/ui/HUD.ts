@@ -608,6 +608,9 @@ export class HUD {
           const hits = effect.data?.hits || 0
           html += `<div style="color: #00ffff; margin-bottom: 5px;">🛡️ ${t.activeEffects.shield}: [${bar}] ${remaining}${t.time.seconds} (${hits} ${t.activeEffects.hits})</div>`
           break
+        case 'laser':
+          html += `<div style="color: #00ffff; margin-bottom: 5px;">⚡ ${t.activeEffects.laser}: [${bar}] ${remaining}${t.time.seconds}</div>`
+          break
         case 'scoreMultiplier':
           html += `<div style="color: #ffd700; margin-bottom: 5px;">★ ${t.activeEffects.scoreMultiplier}: [${bar}] ${remaining}${t.time.seconds}</div>`
           break

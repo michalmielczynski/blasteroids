@@ -130,6 +130,9 @@ export class EntityManager {
     if (this.game.wave >= 6) {
       powerUpTypes.push('blackhole');
     }
+    if (this.game.wave >= 3) {
+      powerUpTypes.push('laser');
+    }
 
     if (this.game.lives === 1) {
       powerUpTypes.push('life', 'life', 'life');

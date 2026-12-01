@@ -35,6 +35,7 @@ export const de: Translations = {
     rotatingBlades: 'ROTIERENDE KLINGEN',
     homingMissiles: 'LENKRAKETEN',
     blackHole: 'SCHWARZES LOCH',
+    laser: 'LASER',
   },
 
   // Active effects display
@@ -43,6 +44,7 @@ export const de: Translations = {
     spreadShot: 'Streuschuss',
     longRange: 'Lange Reichweite',
     shield: 'Schild',
+    laser: 'LASER',
     scoreMultiplier: '2X Punkte',
     hits: 'Treffer',
   },

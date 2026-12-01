@@ -10,6 +10,7 @@ import { strengthFromShieldHits } from '../systems/ForceField'
 
 // Spin-locator: append a trail entry (beaconed by Game). No-op outside bench.
 function GameMark(name: string): void {
+  // SAFETY: __DSH_MARK__ is an optional bench-only beacon; absence is safe
   const w = window as unknown as { __DSH_MARK__?: (n: string) => void }
   if (w.__DSH_MARK__) w.__DSH_MARK__(name)
 }
@@ -19,6 +20,20 @@ interface ActivePowerUpState {
   endTime: number
   level: number
   hits?: number
+  /** Times this power-up has been collected while active. */
+  collects?: number
+}
+
+/**
+ * Level that a (re)collection produces: full level-up on the first pickup,
+ * then only every other pickup (diminishing stacking) so a pile of pickups
+ * cannot push everything to max in a single wave.
+ */
+function stackedNext(existing: ActivePowerUpState | undefined, cap: number): { level: number, collects: number } {
+  if (!existing) return { level: 1, collects: 1 }
+  const collects = (existing.collects || 1) + 1
+  const gain = collects % 2 === 0 ? 1 : 0
+  return { level: Math.min(existing.level + gain, cap), collects }
 }
 
 /** Reusable presentation view of one active power-up (see fillActivePowerUps). */
@@ -804,13 +819,34 @@ export class Ship extends Entity {
   }
 
   // Power-up activation methods
+  public activateLaser(duration: number): void {
+    const existing = this.activePowerUps.get('laser')
+    const stacked = stackedNext(existing, 3) // Cap at level 3
+
+    this.activePowerUps.set('laser', {
+      endTime: performance.now() / 1000 + duration, // Reset duration
+      level: stacked.level,
+      collects: stacked.collects
+    })
+    this.updateBulletColor()
+  }
+
+  public hasLaser(): boolean {
+    return this.activePowerUps.has('laser')
+  }
+
+  public getLaserLevel(): number {
+    return this.activePowerUps.get('laser')?.level || 0
+  }
+
   public activateRapidFire(duration: number): void {
     const existing = this.activePowerUps.get('rapidFire')
-    const newLevel = existing ? Math.min(existing.level + 1, 4) : 1 // Cap at level 4
+    const stacked = stackedNext(existing, 4) // Cap at level 4
 
     this.activePowerUps.set('rapidFire', {
       endTime: performance.now() / 1000 + duration, // Reset duration
-      level: newLevel
+      level: stacked.level,
+      collects: stacked.collects
     })
     this.hasRapidFire = true
     this.updateBulletColor()
@@ -818,11 +854,12 @@ export class Ship extends Entity {
 
   public activateSpreadShot(duration: number): void {
     const existing = this.activePowerUps.get('spreadShot')
-    const newLevel = existing ? Math.min(existing.level + 1, 5) : 1 // Cap at level 5
+    const stacked = stackedNext(existing, 5) // Cap at level 5
 
     this.activePowerUps.set('spreadShot', {
       endTime: performance.now() / 1000 + duration, // Reset duration
-      level: newLevel
+      level: stacked.level,
+      collects: stacked.collects
     })
     this.weaponMode = 'spread'
     this.updateBulletColor()
@@ -830,11 +867,12 @@ export class Ship extends Entity {
 
   public activateLongRange(duration: number): void {
     const existing = this.activePowerUps.get('longRange')
-    const newLevel = existing ? Math.min(existing.level + 1, 5) : 1 // Cap at level 5
+    const stacked = stackedNext(existing, 5) // Cap at level 5
 
     this.activePowerUps.set('longRange', {
       endTime: performance.now() / 1000 + duration, // Reset duration
-      level: newLevel
+      level: stacked.level,
+      collects: stacked.collects
     })
     this.hasLongRange = true
     this.updateBulletColor()
@@ -870,12 +908,13 @@ export class Ship extends Entity {
     // Cap at 15 hits total
     const currentHits = existing?.hits || 0
     const newHits = Math.min(currentHits + 3, 15)
-    const newLevel = existing ? existing.level + 1 : 1
+    const stacked = stackedNext(existing, 10)
 
     this.activePowerUps.set('shield', {
       endTime: performance.now() / 1000 + duration, // Reset duration
-      level: newLevel,
-      hits: newHits
+      level: stacked.level,
+      hits: newHits,
+      collects: stacked.collects
     })
     this.hasShield = true
     this.shieldHits = newHits
@@ -892,27 +931,29 @@ export class Ship extends Entity {
 
   public activateScoreMultiplier(duration: number): void {
     const existing = this.activePowerUps.get('scoreMultiplier')
-    const newLevel = existing ? Math.min(existing.level + 1, 5) : 1 // Cap at level 5
+    const stacked = stackedNext(existing, 5) // Cap at level 5
 
     this.activePowerUps.set('scoreMultiplier', {
       endTime: performance.now() / 1000 + duration, // Reset duration
-      level: newLevel
+      level: stacked.level,
+      collects: stacked.collects
     })
 
     // Formula: multiplier = min(1 + level, 6)
     // Level 1: 2x, Level 2: 3x, Level 3: 4x, Level 4: 5x, Level 5: 6x
-    this.scoreMultiplier = Math.min(1 + newLevel, 6)
+    this.scoreMultiplier = Math.min(1 + stacked.level, 6)
   }
 
   public activateRotatingWeapon(_duration: number, scene: THREE.Scene, _armCount: number = 3): void {
     const existing = this.activePowerUps.get('rotatingWeapon')
-    const newLevel = existing ? Math.min(existing.level + 1, 4) : 1 // Cap at level 4
+    const stacked = stackedNext(existing, 4) // Cap at level 4
 
     // Rotating weapon is permanent - no timeout
     // Set endTime to infinity so it never expires
     this.activePowerUps.set('rotatingWeapon', {
       endTime: Infinity,
-      level: newLevel
+      level: stacked.level,
+      collects: stacked.collects
     })
     this.scene = scene
 
@@ -1016,6 +1057,9 @@ export class Ship extends Entity {
         break
       case 'rotatingWeapon':
         this.deactivateRotatingWeapon()
+        break
+      case 'laser':
+        this.updateBulletColor()
         break
     }
   }
@@ -1367,11 +1411,12 @@ export class Ship extends Entity {
 
   public activateBomb(duration: number): void {
     const existing = this.activePowerUps.get('bomb')
-    const newLevel = existing ? Math.min(existing.level + 1, 3) : 1 // Cap at level 3
+    const stacked = stackedNext(existing, 3) // Cap at level 3
 
     this.activePowerUps.set('bomb', {
       endTime: performance.now() / 1000 + duration, // Reset duration
-      level: newLevel
+      level: stacked.level,
+      collects: stacked.collects
     })
   }
 

@@ -57,6 +57,7 @@ export class Game {
    private alienFlocks: AlienFlock[] = []
    private boss: AlienCommandShip | null = null
    private powerUps: PowerUp[] = []
+  private testPowerUpKind: 'shield' | 'rotatingWeapon' = 'shield'
    private bombs: Bomb[] = []
    private buildups: Buildup[] = []
    private homingMissiles: HomingMissile[] = []
@@ -169,6 +170,11 @@ export class Game {
     top: 0,
     bottom: 0
   }
+
+  // Laser beam: built once, reused. Geometry/material shared, never disposed
+  // per shot.
+  private laserBeamMesh: THREE.Mesh | null = null
+  private laserCooldownUntil = 0
 
   // Memory leak prevention: track all setTimeout IDs for cleanup
   private activeTimeouts: Set<number> = new Set()
@@ -1419,6 +1425,11 @@ export class Game {
       powerUpTypes.push('blackhole')
     }
 
+    // Wave 3+: Add laser
+    if (this.wave >= 3) {
+      powerUpTypes.push('laser')
+    }
+
     // Increase life power-up chance when low on lives
     if (this.lives === 1) {
       // 1 life left: CRITICAL - add 3 extra life entries
@@ -1433,10 +1444,10 @@ export class Game {
 
   private spawnPowerUp(spawnPosition?: THREE.Vector3) {
     // Aggressive spawn chance at higher waves for exciting gameplay
-    const baseChance = 0.08 // 8% base chance at wave 1
+    const baseChance = 0.05 // 5% base chance at wave 1
     // Rapid increase with wave progression
-    const waveBonus = Math.min(this.wave * 0.025, 0.42) // +2.5% per wave, up to +42% at wave 17+
-    const spawnChance = Math.min(baseChance + waveBonus, 0.50) // Max 50% chance
+    const waveBonus = Math.min(this.wave * 0.018, 0.32) // +1.8% per wave, up to +32% at wave 18+
+    const spawnChance = Math.min(baseChance + waveBonus, 0.38) // Max 38% chance
 
     if (Math.random() < spawnChance) {
       // Allow more power-ups on screen for exciting high-level gameplay
@@ -1681,13 +1692,20 @@ export class Game {
       this.recordMark('u2', performance.now())
     }
 
+    // Hide laser beam when the power-up lapses
+    if (!this.ship.hasLaser()) {
+      if (this.laserBeamMesh) this.laserBeamMesh.visible = false
+    }
+
     // Wrap ship at screen edges
     const bounds = this.getScreenBounds()
     this.physics.wrapScreen(this.ship, bounds.width, bounds.height)
 
     // Automatic continuous shooting (no fire button required)
     // Skip shooting during approach animation
-    if (!this.ship.isInApproachAnimation()) {
+    if (!this.ship.isInApproachAnimation() && this.ship.hasLaser()) {
+      this.applyLaserBeam()
+    } else if (!this.ship.isInApproachAnimation()) {
       const bulletResult = this.ship.shoot()
       if (bulletResult) {
         // Prepare powerup configuration for sound volume scaling
@@ -1722,6 +1740,41 @@ export class Game {
         }
         // Rear fire is silent (no sound effect to avoid spam)
       }
+    }
+
+    // Test helper: L spawns a laser pickup near the ship
+    if (input.wasJustPressed('KeyL')) {
+      const shipPos = this.ship.getPosition()
+      const angle = Math.random() * Math.PI * 2
+      const position = new THREE.Vector3(
+        shipPos.x + Math.cos(angle) * 5,
+        shipPos.y + Math.sin(angle) * 5,
+        0
+      )
+      const powerUp = new PowerUp('laser', position)
+      this.powerUps.push(powerUp)
+      this.scene.add(powerUp.getMesh())
+      const ring = powerUp.getRing()
+      if (ring) this.scene.add(ring)
+      this.soundManager.playPowerUpAppear('laser')
+    }
+
+    // Test helper: T spawns the shield/rotating-weapon pickup near the ship, alternating
+    if (input.wasJustPressed('KeyT')) {
+      this.testPowerUpKind = this.testPowerUpKind === 'shield' ? 'rotatingWeapon' : 'shield'
+      const shipPos = this.ship.getPosition()
+      const angle = Math.random() * Math.PI * 2
+      const position = new THREE.Vector3(
+        shipPos.x + Math.cos(angle) * 5,
+        shipPos.y + Math.sin(angle) * 5,
+        0
+      )
+      const powerUp = new PowerUp(this.testPowerUpKind, position)
+      this.powerUps.push(powerUp)
+      this.scene.add(powerUp.getMesh())
+      const ring = powerUp.getRing()
+      if (ring) this.scene.add(ring)
+      this.soundManager.playPowerUpAppear(this.testPowerUpKind)
     }
 
     // Handle summon powerup ability (E key)
@@ -1971,7 +2024,7 @@ export class Game {
       this.particleSystem.createExplosion(bossPos, 0xff0000, 100)
       this.cameraController.addShake('explosion', 1.5)
       this.hitStop.add(0.14)
-      this.soundManager.playPositionalSfx('explosion', bossPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
+      this.soundManager.playPositionalSfx('alienExplosion', bossPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
       
       // Award points for boss kill
       const bossPoints = 1000 * this.ship.getScoreMultiplier()
@@ -2248,6 +2301,9 @@ export class Game {
     }
     this.updateSpatialGrid()
     if (this.profilingEnabled) this.profileStats.spatialGridRebuild = performance.now() - _profGridStart
+
+    // Shield is an active repelling field: push rocks away before collisions resolve
+    this.applyShieldRepulsion()
 
     // Check collisions (now using spatial grid)
     const _profCollisionStart = this.profilingEnabled ? performance.now() : 0
@@ -3033,14 +3089,14 @@ export class Game {
         this.ship.activateRapidFire(duration)
         const rapidLevel = this.ship.getPowerUpLevel('rapidFire')
         this.hud.showPowerUpNotification(`⚡ ${t.powerups.rapidFire}${rapidLevel > 1 ? ` x${rapidLevel}` : ''}!`, '#ff00ff')
-        this.soundManager.playRapidFirePickup()
+        this.soundManager.playPowerUpSmall()
         this.particleSystem.createExplosion(powerUp.getPosition(), 0xff00ff, 15)
         break
       case 'spread':
         this.ship.activateSpreadShot(duration)
         const spreadLevel = this.ship.getPowerUpLevel('spreadShot')
         this.hud.showPowerUpNotification(`🔫 ${t.powerups.spreadShot}${spreadLevel > 1 ? ` x${spreadLevel}` : ''}!`, '#00ff00')
-        this.soundManager.playSpreadShotPickup()
+        this.soundManager.playPowerUpSmall()
         this.particleSystem.createExplosion(powerUp.getPosition(), 0x00ff00, 15)
         break
       case 'bomb':
@@ -3049,7 +3105,7 @@ export class Game {
         this.launchCascadingBomb()
         const bombLevel = this.ship.getBombLevel()
         this.hud.showPowerUpNotification(`💣 ${t.powerups.cascadingBomb}${bombLevel > 1 ? ` x${bombLevel}` : ''}!`, '#ff0000', 1.5)
-        this.soundManager.playPowerUp()
+        this.soundManager.playPowerUpBig()
         this.particleSystem.createExplosion(powerUp.getPosition(), 0xff3300, 20)
         break
       case 'shield':
@@ -3058,13 +3114,13 @@ export class Game {
         this.ship.activateTimedShield(shieldDuration, 3, this.scene)
         const shieldHits = this.ship.getPowerUpHits('shield') || 3
         this.hud.showPowerUpNotification(`🛡️ ${t.powerups.shield} (${shieldHits} ${t.activeEffects.hits})!`, '#00ffff')
-        this.soundManager.playPowerUp()
+        this.soundManager.playPowerUpBig()
         this.particleSystem.createExplosion(powerUp.getPosition(), 0x00ffff, 15)
         break
       case 'life':
         this.lives++
         this.hud.showPowerUpNotification(`❤️ ${t.powerups.extraLife}!`, '#ff0000')
-        this.soundManager.playPowerUp()
+        this.soundManager.playPowerUpBig()
         this.particleSystem.createExplosion(powerUp.getPosition(), 0xff0000, 20)
         break
       case 'scoreMultiplier':
@@ -3073,14 +3129,14 @@ export class Game {
         this.ship.activateScoreMultiplier(multiplierDuration)
         const multiplier = this.ship.getScoreMultiplier()
         this.hud.showPowerUpNotification(`★ ${multiplier}X ${t.powerups.score}!`, '#ffd700')
-        this.soundManager.playPowerUp()
+        this.soundManager.playPowerUpSmall()
         this.particleSystem.createExplosion(powerUp.getPosition(), 0xffd700, 15)
         break
       case 'longRange':
         this.ship.activateLongRange(duration)
         const longRangeLevel = this.ship.getLongRangeLevel()
         this.hud.showPowerUpNotification(`🎯 ${t.powerups.longRange}${longRangeLevel > 1 ? ` x${longRangeLevel}` : ''}!`, '#ff8800')
-        this.soundManager.playLongRangePickup()
+        this.soundManager.playPowerUpSmall()
         this.particleSystem.createExplosion(powerUp.getPosition(), 0xff8800, 15)
         break
       case 'rotatingWeapon':
@@ -3090,19 +3146,27 @@ export class Game {
         const weaponSystem = this.ship.getRotatingWeaponSystem()
         const armCount = weaponSystem?.getArmCount() || 3
         this.hud.showPowerUpNotification(`⚡ ${t.powerups.rotatingBlades} (${armCount} ${t.units.arms})!`, '#ff6600')
-        this.soundManager.playPowerUp()
+        this.soundManager.playPowerUpBig()
         this.particleSystem.createExplosion(powerUp.getPosition(), 0xff6600, 20)
+        break
+      case 'laser':
+        this.ship.activateLaser(duration)
+        const laserLevel = this.ship.getLaserLevel()
+        this.hud.showPowerUpNotification(`🔥 ${t.powerups.laser}${laserLevel > 1 ? ` x${laserLevel}` : ''}!`, '#00ffff', 1.5)
+        this.soundManager.playPowerUpBig()
+        this.particleSystem.createExplosion(powerUp.getPosition(), 0x00ffff, 20)
+        this.soundManager.playLaserBeam()
         break
       case 'homingMissiles':
         this.launchHomingMissileBarrage()
         this.hud.showPowerUpNotification(`🚀 ${t.powerups.homingMissiles}!`, '#ff0033', 1.5)
-        this.soundManager.playPowerUp()
+        this.soundManager.playPowerUpBig()
         this.particleSystem.createExplosion(powerUp.getPosition(), 0xff0033, 25)
         break
       case 'blackhole':
         this.spawnBlackHole()
         this.hud.showPowerUpNotification(`🌀 ${t.powerups.blackHole}!`, '#4400ff', 2.0)
-        this.soundManager.playPowerUp()
+        this.soundManager.playPowerUpBig()
         this.particleSystem.createExplosion(powerUp.getPosition(), 0x4400ff, 30)
         break
     }
@@ -3377,7 +3441,7 @@ export class Game {
       // Shake and sound with positional panning based on alien position
       const shieldAlienPos = alien.getPosition()
       this.cameraController.addShake('explosion', 0.6)
-      this.soundManager.playPositionalSfx('explosion', shieldAlienPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
+      this.soundManager.playPositionalSfx('alienExplosion', shieldAlienPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
 
       return;
     }
@@ -3523,7 +3587,7 @@ export class Game {
       if (!stillAlive) {
         // Boss is dead (handled in update loop) - positional sound set here, actual play happens in update loop
         const bossDeathPos = this.boss.getPosition()
-        this.soundManager.playPositionalSfx('explosion', bossDeathPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
+        this.soundManager.playPositionalSfx('alienExplosion', bossDeathPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
       } else {
         // Show phase change notification
         const phase = this.boss.getPhase()
@@ -3688,7 +3752,7 @@ export class Game {
 
       // Play explosion sound with positional panning based on alien position
       const alienPos = alien.getPosition()
-      this.soundManager.playPositionalSfx('explosion', alienPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
+      this.soundManager.playPositionalSfx('alienExplosion', alienPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
 
       // Add score based on difficulty (with multiplier)
       const multiplier = this.ship.getScoreMultiplier()
@@ -3702,34 +3766,203 @@ export class Game {
     }
   }
 
+  private applyShieldRepulsion(): void {
+    if (!this.ship.hasShieldActive()) return
+    const shipPos = this.ship.getPosition()
+    const repelRadius = 5.0
+    const tmp = new THREE.Vector3()
+    for (let i = 0; i < this.asteroids.length; i++) {
+      const asteroid = this.asteroids[i]
+      if (asteroid.isDyingNow()) continue
+      const pos = asteroid.getPositionOut(tmp)
+      const dx = pos.x - shipPos.x
+      const dy = pos.y - shipPos.y
+      const dist = Math.sqrt(dx * dx + dy * dy)
+      if (dist >= repelRadius || dist === 0) continue
+      const push = 16 * (1 - dist / repelRadius) + 8
+      asteroid.setVelocity(new THREE.Vector3(dx / dist * push, dy / dist * push, 0))
+      this.visualEffects.createFlashLight(pos, 0x00ffff, 25, 0.06)
+      this.soundManager.playShieldRepel()
+    }
+  }
+
+  // Instant-hit beam: zero travel time, lethal along the whole line.
+  // Replaces all normal weaponry while the laser power-up is active.
+  private applyLaserBeam(): void {
+    const now = performance.now() / 1000
+    if (now < this.laserCooldownUntil) {
+      this.updateLaserBeamMesh(this.ship.getPosition())
+      return
+    }
+    this.laserCooldownUntil = now + 0.1 // ~10 beams/s: hits are per-tick, not per frame
+
+    const shipPos = this.ship.getPosition()
+    const rotation = this.ship.getRotation()
+    const dirX = Math.sin(-rotation)
+    const dirY = Math.cos(-rotation)
+    const maxDist = 60
+
+    // Damage everything along the ray
+    const beamHalf = 0.5 // generous hit width vs the thin visual core
+
+    // Asteroids
+    for (let i = this.asteroids.length - 1; i >= 0; i--) {
+      const asteroid = this.asteroids[i]
+      if (asteroid.isDyingNow()) continue
+      const pos = asteroid.getPosition()
+      const dx = pos.x - shipPos.x
+      const dy = pos.y - shipPos.y
+      const along = dx * dirX + dy * dirY
+      if (along < 0) continue
+      const perp = Math.abs(dx * dirY - dy * dirX)
+      if (perp > asteroid.getRadius() + beamHalf) continue
+
+      const destroyed = asteroid.takeDamage(1, new THREE.Vector3(dirX * 12, dirY * 12, 0))
+      if (destroyed) {
+        asteroid.triggerShatterAnimation()
+        this.particleSystem.createExplosion(pos, 0x00ffff, 20)
+        this.visualEffects.createFlashLight(pos, 0x00ffff, 60, 0.2)
+        this.soundManager.playPositionalSfx('explosion', pos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
+        const multiplier = this.ship.getScoreMultiplier()
+        switch (asteroid.getSize()) {
+          case 'xlarge': this.score += 10 * multiplier; this.splitAsteroid(asteroid); break
+          case 'large': this.score += 20 * multiplier; this.splitAsteroid(asteroid); break
+          case 'medium': this.score += 50 * multiplier; this.splitAsteroid(asteroid); break
+          case 'small': this.score += 100 * multiplier; this.splitAsteroid(asteroid); break
+        }
+      } else {
+        this.particleSystem.createExplosion(pos, 0x00aaaa, 6)
+        this.soundManager.playHit()
+      }
+    }
+
+    // Aliens
+    for (let i = this.aliens.length - 1; i >= 0; i--) {
+      const alien = this.aliens[i]
+      const pos = alien.getPosition()
+      const dx = pos.x - shipPos.x
+      const dy = pos.y - shipPos.y
+      const along = dx * dirX + dy * dirY
+      if (along < 0) continue
+      const perp = Math.abs(dx * dirY - dy * dirX)
+      if (perp > alien.getRadius() + beamHalf) continue
+
+      this.spawnBuildup(pos)
+      this.scene.remove(alien.getMesh())
+      this.aliens.splice(i, 1)
+      this.particleSystem.createExplosion(pos, 0xff3366, 30)
+      this.visualEffects.createFlashLight(pos, 0xff3366, 80, 0.25)
+      this.soundManager.playPositionalSfx('alienExplosion', pos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
+      const multiplier = this.ship.getScoreMultiplier()
+      const baseScore = 200 + (alien.getDifficultyLevel() * 50)
+      this.score += baseScore * multiplier
+    }
+
+    // Flocks
+    for (let i = this.alienFlocks.length - 1; i >= 0; i--) {
+      const flock = this.alienFlocks[i]
+      const pos = flock.getPosition()
+      const dx = pos.x - shipPos.x
+      const dy = pos.y - shipPos.y
+      const along = dx * dirX + dy * dirY
+      if (along < 0) continue
+      const perp = Math.abs(dx * dirY - dy * dirX)
+      if (perp > flock.getRadius() + beamHalf) continue
+
+      this.spawnBuildup(pos, flock.getSwarmId())
+      this.scene.remove(flock.getMesh())
+      this.alienFlocks.splice(i, 1)
+      this.particleSystem.createExplosion(pos, 0x00cccc, 20)
+      this.visualEffects.createFlashLight(pos, 0x00ccff, 60, 0.2)
+      this.soundManager.playPositionalSfx('alienExplosion', pos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
+      this.score += 50 * this.ship.getScoreMultiplier()
+    }
+
+    // Boss
+    if (this.boss && !this.boss.isDead()) {
+      const pos = this.boss.getPosition()
+      const dx = pos.x - shipPos.x
+      const dy = pos.y - shipPos.y
+      const along = dx * dirX + dy * dirY
+      if (along >= 0) {
+        const perp = Math.abs(dx * dirY - dy * dirX)
+        if (perp <= this.boss.getRadius() + beamHalf) {
+          const stillAlive = this.boss.takeDamage()
+          this.visualEffects.createFlashLight(pos, 0x00ffff, 60, 0.2)
+          this.soundManager.playHit()
+          this.score += 50 * this.ship.getScoreMultiplier()
+          if (!stillAlive) {
+            // Deferred death handling happens in the main loop; nothing to do here
+          }
+        }
+      }
+    }
+
+    // Beam visuals and sound (per tick is enough)
+    this.updateLaserBeamMesh(shipPos)
+    this.soundManager.playLaserBeam()
+  }
+
+  private updateLaserBeamMesh(shipPos: THREE.Vector3): void {
+    const laserOn = this.ship.hasLaser()
+    if (!laserOn) {
+      if (this.laserBeamMesh) this.laserBeamMesh.visible = false
+      return
+    }
+    if (!this.laserBeamMesh) {
+      const geometry = new THREE.PlaneGeometry(0.4, 60)
+      const material = new THREE.MeshBasicMaterial({
+        color: 0x00ffff,
+        transparent: true,
+        opacity: 0.9,
+        blending: THREE.AdditiveBlending,
+        depthTest: false,
+        depthWrite: false,
+        side: THREE.DoubleSide
+      })
+      const mesh = new THREE.Mesh(geometry, material)
+      mesh.renderOrder = 50
+      mesh.visible = false
+      this.scene.add(mesh)
+      this.laserBeamMesh = mesh
+    }
+    const rotation = this.ship.getRotation()
+    const dirX = Math.sin(-rotation)
+    const dirY = Math.cos(-rotation)
+    const mesh = this.laserBeamMesh
+    mesh.visible = true
+    mesh.position.set(shipPos.x + dirX * 30, shipPos.y + dirY * 30, 0)
+    mesh.rotation.z = rotation
+  }
+
   private handleShipAsteroidCollision(asteroid: Asteroid, asteroidIndex: number) {
     // Check if ship is invincible
     if (this.ship.isInvincibleState()) {
       return; // Ignore collision during invincibility
     }
 
-    // Check if ship has shield
+    // Check if ship has shield: the shield is a repelling field - it pushes
+    // the rock away instead of shattering it
     if (this.ship.hasShieldActive()) {
-      // Decrement shield hits (shield may be depleted)
-      this.ship.decrementShieldHits();
+      this.ship.decrementShieldHits()
 
-      // Remove the asteroid using splice (preserves array reference)
-      this.scene.remove(asteroid.getMesh())
-      this.asteroids.splice(asteroidIndex, 1)
-
-      // Create explosion effect
-      this.particleSystem.createExplosion(asteroid.getPosition())
+      const asteroidPos = asteroid.getPosition()
+      const shipPos = this.ship.getPosition()
+      const dx = asteroidPos.x - shipPos.x
+      const dy = asteroidPos.y - shipPos.y
+      const dist = Math.sqrt(dx * dx + dy * dy) || 1
+      asteroid.setVelocity(new THREE.Vector3(dx / dist * 22, dy / dist * 22, 0))
 
       // Create cyan flash for shield hit
-      this.visualEffects.createFlashLight(asteroid.getPosition(), 0x00ffff, 60, 0.2)
+      this.visualEffects.createFlashLight(asteroidPos, 0x00ffff, 60, 0.2)
 
       // Create screen shake effect
       this.cameraController.addShake('impact', 0.5)
 
-      // Play hit sound instead of explosion
-      this.soundManager.playHit()
+      // Play shield repel sound instead of explosion
+      this.soundManager.playShieldRepel()
 
-      return;
+      return
     }
 
     // Remove one life
@@ -4863,7 +5096,7 @@ export class Game {
 
     // Play explosion sound with positional panning based on flock position
     const bulletFlockPos = flock.getPosition()
-    this.soundManager.playPositionalSfx('explosion', bulletFlockPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
+    this.soundManager.playPositionalSfx('alienExplosion', bulletFlockPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
 
     // Add score (with multiplier) - lower than regular aliens
     const multiplier = this.ship.getScoreMultiplier()
@@ -4887,7 +5120,7 @@ export class Game {
 
     // Play explosion sound with positional panning based on flock position
     const flockAsteroidPos = flock.getPosition()
-    this.soundManager.playPositionalSfx('explosion', flockAsteroidPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
+    this.soundManager.playPositionalSfx('alienExplosion', flockAsteroidPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
 
     // Add score (with multiplier) - same as shooting them
     const multiplier = this.ship.getScoreMultiplier()
@@ -4930,6 +5163,7 @@ export class Game {
   }
 
   private handleWeaponArmAsteroidCollision(arm: RotatingWeaponArm, asteroid: Asteroid, _asteroidIndex: number, weaponSystem: any): void {
+    this.soundManager.playWeaponArmHit()
     // Calculate impact velocity from rotating weapon (tangential velocity)
     const weaponVelocity = arm.getVelocity()
 
@@ -4996,6 +5230,7 @@ export class Game {
   }
 
   private handleWeaponArmAlienCollision(arm: RotatingWeaponArm, alien: AlienShip, alienIndex: number, weaponSystem: any): void {
+    this.soundManager.playWeaponArmHit()
     // Spawn buildup at alien death position
     this.spawnBuildup(alien.getPosition())
 
@@ -5014,7 +5249,7 @@ export class Game {
 
     // Play explosion sound with positional panning based on alien position
     const weaponAlienPos = alien.getPosition()
-    this.soundManager.playPositionalSfx('explosion', weaponAlienPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
+    this.soundManager.playPositionalSfx('alienExplosion', weaponAlienPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
 
     // Add score based on difficulty (with multiplier)
     const multiplier = this.ship.getScoreMultiplier()
@@ -5027,6 +5262,7 @@ export class Game {
   }
 
   private handleWeaponArmFlockCollision(arm: RotatingWeaponArm, flock: AlienFlock, flockIndex: number, weaponSystem: any): void {
+    this.soundManager.playWeaponArmHit()
     // Spawn buildup at flock death position (pass swarm ID)
     this.spawnBuildup(flock.getPosition(), flock.getSwarmId())
 
@@ -5045,7 +5281,7 @@ export class Game {
 
     // Play explosion sound with positional panning based on flock position
     const weaponFlockPos = flock.getPosition()
-    this.soundManager.playPositionalSfx('explosion', weaponFlockPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
+    this.soundManager.playPositionalSfx('alienExplosion', weaponFlockPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
 
     // Add score (with multiplier)
     const multiplier = this.ship.getScoreMultiplier()
@@ -5146,7 +5382,7 @@ export class Game {
 
     // Play explosion sound with positional panning based on alien position
     const missileAlienPos = alien.getPosition()
-    this.soundManager.playPositionalSfx('explosion', missileAlienPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
+    this.soundManager.playPositionalSfx('alienExplosion', missileAlienPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
 
     // Add score based on difficulty (with multiplier)
     const multiplier = this.ship.getScoreMultiplier()
@@ -5181,7 +5417,7 @@ export class Game {
 
     // Play explosion sound with positional panning based on flock position
     const weaponFlockPos = flock.getPosition()
-    this.soundManager.playPositionalSfx('explosion', weaponFlockPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
+    this.soundManager.playPositionalSfx('alienExplosion', weaponFlockPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
 
     // Add score (with multiplier)
     const multiplier = this.ship.getScoreMultiplier()

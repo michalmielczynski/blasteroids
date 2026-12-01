@@ -33,6 +33,7 @@ export const en = {
     rotatingBlades: 'ROTATING BLADES',
     homingMissiles: 'HOMING MISSILES',
     blackHole: 'BLACK HOLE',
+    laser: 'LASER',
   },
 
   // Active effects display
@@ -42,6 +43,7 @@ export const en = {
     longRange: 'Long Range',
     shield: 'Shield',
     scoreMultiplier: '2X Score',
+    laser: 'Laser',
     hits: 'hits',
   },
 
@@ -145,6 +147,7 @@ export type Translations = {
     rotatingBlades: string
     homingMissiles: string
     blackHole: string
+    laser: string
   }
   activeEffects: {
     rapidFire: string
@@ -152,6 +155,7 @@ export type Translations = {
     longRange: string
     shield: string
     scoreMultiplier: string
+    laser: string
     hits: string
   }
   notifications: {
