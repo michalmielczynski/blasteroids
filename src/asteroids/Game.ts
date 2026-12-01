@@ -182,6 +182,7 @@ export class Game {
 
   // Event listener references for cleanup
   private welcomeScreenClickHandler?: () => void
+  private welcomeScreenKeyHandler?: (event: KeyboardEvent) => void
   private windowResizeHandler?: () => void
   private welcomeHofTimerId?: number
   private welcomeHofHideTimerId?: number
@@ -322,6 +323,15 @@ export class Game {
         this.startGame()
       }
       welcomeScreen.addEventListener('click', this.welcomeScreenClickHandler)
+      this.welcomeScreenKeyHandler = (event: KeyboardEvent) => {
+        const ws = document.getElementById('welcome-screen')
+        if (!ws || ws.classList.contains('hidden')) return
+        if (event.code === 'Space' || event.code === 'Enter') {
+          event.preventDefault()
+          this.startGame()
+        }
+      }
+      window.addEventListener('keydown', this.welcomeScreenKeyHandler)
     }
 
     // Create camera (orthographic for top-down view)
@@ -3800,7 +3810,6 @@ export class Game {
     const rotation = this.ship.getRotation()
     const dirX = Math.sin(-rotation)
     const dirY = Math.cos(-rotation)
-    const maxDist = 60
 
     // Damage everything along the ray
     const beamHalf = 0.5 // generous hit width vs the thin visual core
@@ -5561,6 +5570,10 @@ export class Game {
     const welcomeScreen = document.getElementById('welcome-screen')
     if (welcomeScreen && this.welcomeScreenClickHandler) {
       welcomeScreen.removeEventListener('click', this.welcomeScreenClickHandler)
+    }
+    if (this.welcomeScreenKeyHandler) {
+      window.removeEventListener('keydown', this.welcomeScreenKeyHandler)
+      this.welcomeScreenKeyHandler = undefined
     }
 
     // Clean up Three.js objects
