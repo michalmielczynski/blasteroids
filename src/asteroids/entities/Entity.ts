@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 
-export type EntityType = 'ship' | 'asteroid' | 'alien' | 'flock' | 'bullet' | 'torpedo' | 'homingMissile' | 'bomb' | 'blackhole' | 'powerUp' | 'buildup' | 'boss' | 'weaponArm'
+export type EntityType = 'ship' | 'asteroid' | 'alien' | 'flock' | 'bullet' | 'torpedo' | 'homingMissile' | 'bomb' | 'blackhole' | 'powerUp' | 'buildup' | 'boss' | 'weaponArm' | 'diamond'
 
 export abstract class Entity {
   protected mesh!: THREE.Mesh | THREE.Group

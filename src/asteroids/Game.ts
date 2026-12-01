@@ -24,6 +24,7 @@ import type { PowerUpType } from './entities/PowerUp'
 import { CameraController } from './systems/CameraController'
 import { RotatingWeaponArm } from './entities/RotatingWeapon'
 import { Buildup } from './entities/Buildup'
+import { Diamond } from './entities/Diamond'
 import type { LocalizationManager } from '../systems/LocalizationManager'
 import { LightPool } from './utils/LightPool'
 import { SpatialGrid } from './systems/SpatialGrid'
@@ -57,6 +58,9 @@ export class Game {
    private alienFlocks: AlienFlock[] = []
    private boss: AlienCommandShip | null = null
    private powerUps: PowerUp[] = []
+  private diamonds: Diamond[] = []
+  private firstDiamondSpawned = false
+  private diamondPendingForWave = false
   private testPowerUpKind: 'shield' | 'rotatingWeapon' = 'shield'
    private bombs: Bomb[] = []
    private buildups: Buildup[] = []
@@ -787,6 +791,8 @@ export class Game {
   private createAsteroids() {
     // Reset level progression flag
     this.progressingToNextLevel = false
+
+    this.firstDiamondSpawned = false
     
     // Show big "LEVEL X" announcement
     this.hud.showLevelAnnouncement(this.wave)
@@ -808,7 +814,28 @@ export class Game {
 
     // Boss waves (every 5 waves) have NO asteroids - only boss and swarms
     const isBossWave = this.wave % 5 === 0 && this.wave >= 5
-    
+
+    // Diamond policy: level 1 and boss levels always carry one (feature discovery
+    // and the boss fight's own bonus); other levels roll ~1 in 4. On a pending
+    // wave the first broken asteroid drops the diamond.
+    this.diamondPendingForWave = this.wave === 1 || isBossWave || Math.random() < 0.25
+
+    // Boss levels have no rocks to hide it in, so the diamond is on screen from
+    // the start, placed at the edge like the boss so it does not block the arena.
+    if (isBossWave) {
+      const bounds = this.getScreenBounds()
+      const side = Math.floor(Math.random() * 4)
+      const offset = 6
+      const position = side === 0
+        ? new THREE.Vector3((Math.random() - 0.5) * bounds.width * 0.6, bounds.top - offset, 0)
+        : side === 1
+          ? new THREE.Vector3((Math.random() - 0.5) * bounds.width * 0.6, bounds.bottom + offset, 0)
+          : side === 2
+            ? new THREE.Vector3(bounds.left + offset, (Math.random() - 0.5) * bounds.height * 0.6, 0)
+            : new THREE.Vector3(bounds.right - offset, (Math.random() - 0.5) * bounds.height * 0.6, 0)
+      this.addDiamond(position)
+    }
+
     if (!isBossWave) {
       // Progressive difficulty: more asteroids each wave (exciting growth)
       const asteroidCount = 3 + Math.floor(this.wave * 1.2) // More aggressive growth for excitement
@@ -1834,6 +1861,17 @@ export class Game {
       this.physics.wrapScreen(powerUp, bounds.width, bounds.height)
     }
 
+    // Update diamonds (rare bonus rocks)
+    for (let i = this.diamonds.length - 1; i >= 0; i--) {
+      const diamond = this.diamonds[i]
+      diamond.update(deltaTime)
+      this.physics.wrapScreen(diamond, bounds.width, bounds.height)
+      if (diamond.shouldRemove()) {
+        this.scene.remove(diamond.getMesh())
+        this.diamonds.splice(i, 1)
+      }
+    }
+
     // Update buildups (also magnetic attraction)
     for (let i = this.buildups.length - 1; i >= 0; i--) {
       const buildup = this.buildups[i]
@@ -2743,6 +2781,19 @@ export class Game {
       const nearby = this.targetGrid.getNearby(bullet)
       let bulletHit = false
 
+      // Check diamonds (rare bonus rocks: one bullet bursts them into power-ups)
+      for (let d = this.diamonds.length - 1; d >= 0; d--) {
+        const diamond = this.diamonds[d]
+        if (this.collision.checkCollision(bullet, diamond)) {
+          this.bulletPool.release(bullet)
+          this.bullets.splice(i, 1)
+          this.handleDiamondHit(diamond, d)
+          bulletHit = true
+          break
+        }
+      }
+      if (bulletHit) continue
+
       // Check bullet against nearby asteroids only
       for (const entity of nearby) {
         if (entity === bullet) continue
@@ -2937,6 +2988,14 @@ export class Game {
         }
 
         if (missileHit) break
+      }
+    }
+
+    // Ship-diamond collisions (ship collects a diamond -> bursts into power-ups)
+    for (let i = this.diamonds.length - 1; i >= 0; i--) {
+      const diamond = this.diamonds[i]
+      if (this.collision.checkCollision(this.ship, diamond)) {
+        this.handleDiamondHit(diamond, i)
       }
     }
 
@@ -3384,6 +3443,7 @@ export class Game {
         // Destroy asteroid: it collapses (visual ghost) so the blast does not
         // make a whole ring of rocks vanish on one frame
         asteroid.triggerShatterAnimation()
+        this.maybeSpawnDiamond(asteroid.getPosition())
 
         // Add score with multiplier (half points for bomb kills)
         let baseScore = 5 // Default fallback
@@ -3796,8 +3856,59 @@ export class Game {
     }
   }
 
-  // Instant-hit beam: zero travel time, lethal along the whole line.
-  // Replaces all normal weaponry while the laser power-up is active.
+  // Rare lucky-spawn: an asteroid collapses into a Diamond, one per level at most.
+  private maybeSpawnDiamond(position: THREE.Vector3): void {
+    if (this.firstDiamondSpawned) return
+    if (!this.diamondPendingForWave) return
+    this.addDiamond(position)
+  }
+
+  private addDiamond(position: THREE.Vector3): void {
+    this.firstDiamondSpawned = true
+    const diamond = new Diamond(position.clone())
+    this.diamonds.push(diamond)
+    this.scene.add(diamond.getMesh())
+  }
+
+  // Diamond hit: burst into 3-5 distinct power-ups (Boulder Dash-style bonus)
+  private handleDiamondHit(diamond: Diamond, diamondIndex: number): void {
+    const pos = diamond.getPosition()
+    this.scene.remove(diamond.getMesh())
+    this.diamonds.splice(diamondIndex, 1)
+
+    // Three power-ups, exclusively from the shield / rotating weapons / spread set.
+    const pool = ['shield', 'rotatingWeapon', 'spread'] as const
+    const count = 3
+    const placed = new Set<string>()
+    const angle0 = Math.random() * Math.PI * 2
+    for (let i = 0; i < count; i++) {
+      let type = pool[Math.floor(Math.random() * pool.length)]
+      let tries = 0
+      while (placed.has(type) && tries < 12) {
+        type = pool[Math.floor(Math.random() * pool.length)]
+        tries++
+      }
+      placed.add(type)
+      const angle = angle0 + (i / count) * Math.PI * 2
+      const radius = 1.6 + Math.random() * 1.4
+      const powerUp = new PowerUp(type as any, new THREE.Vector3(
+        pos.x + Math.cos(angle) * radius,
+        pos.y + Math.sin(angle) * radius,
+        0
+      ))
+      this.powerUps.push(powerUp)
+      this.scene.add(powerUp.getMesh())
+      const ring = powerUp.getRing()
+      if (ring) this.scene.add(ring)
+      this.soundManager.playPowerUpAppear(type as any)
+    }
+
+    this.particleSystem.createExplosion(pos, 0x00ffdd, 30)
+    this.visualEffects.createFlashLight(pos, 0x00ffdd, 90, 0.3)
+    this.cameraController.addShake('explosion', 0.6)
+    this.soundManager.playPowerUpBig()
+  }
+
   private applyLaserBeam(): void {
     const now = performance.now() / 1000
     if (now < this.laserCooldownUntil) {
@@ -3829,6 +3940,7 @@ export class Game {
       const destroyed = asteroid.takeDamage(1, new THREE.Vector3(dirX * 12, dirY * 12, 0))
       if (destroyed) {
         asteroid.triggerShatterAnimation()
+        this.maybeSpawnDiamond(pos)
         this.particleSystem.createExplosion(pos, 0x00ffff, 20)
         this.visualEffects.createFlashLight(pos, 0x00ffff, 60, 0.2)
         this.soundManager.playPositionalSfx('explosion', pos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
@@ -3843,6 +3955,19 @@ export class Game {
         this.particleSystem.createExplosion(pos, 0x00aaaa, 6)
         this.soundManager.playHit()
       }
+    }
+
+    // Diamonds
+    for (let i = this.diamonds.length - 1; i >= 0; i--) {
+      const diamond = this.diamonds[i]
+      const pos = diamond.getPosition()
+      const dx = pos.x - shipPos.x
+      const dy = pos.y - shipPos.y
+      const along = dx * dirX + dy * dirY
+      if (along < 0) continue
+      const perp = Math.abs(dx * dirY - dy * dirX)
+      if (perp > diamond.getRadius() + beamHalf) continue
+      this.handleDiamondHit(diamond, i)
     }
 
     // Aliens
@@ -4130,6 +4255,7 @@ export class Game {
     // The rock collapses (visual ghost, see triggerShatterAnimation) instead of
     // blinking out; the update loop removes the mesh when the collapse ends.
     asteroid.triggerShatterAnimation()
+    this.maybeSpawnDiamond(asteroid.getPosition())
 
     // Create large explosion effect
     this.particleSystem.createExplosion(asteroid.getPosition(), 0xffaa00, 18)
@@ -4241,6 +4367,7 @@ export class Game {
 
       // Chance to spawn buildup or power-up when asteroid is destroyed
       this.spawnBuildupOrPowerUp(asteroid.getPosition())
+      this.maybeSpawnDiamond(asteroid.getPosition())
       // Level completion check is handled in checkForLevelCompletion() at end of update()
     } else {
       // Asteroid still alive - create smaller hit effect
@@ -4460,6 +4587,9 @@ export class Game {
     this.lives = 3
     this.wave = 1
     this.gameOver = false
+    this.firstDiamondSpawned = false
+    for (const diamond of this.diamonds) { this.scene.remove(diamond.getMesh()) }
+    this.diamonds.length = 0
     this.paused = false
     this.gameStarted = false
     this.progressingToNextLevel = false
@@ -5183,6 +5313,7 @@ export class Game {
       // The rock collapses into its fragments (visual ghost, see
       // triggerShatterAnimation) instead of disappearing in one frame.
       asteroid.triggerShatterAnimation()
+      this.maybeSpawnDiamond(asteroid.getPosition())
 
       // Create explosion effect
       this.particleSystem.createExplosion(asteroid.getPosition(), 0xff6600, 20)
@@ -5319,6 +5450,7 @@ export class Game {
       // Collapse into the fragments rather than blinking out (see
       // triggerShatterAnimation); the update loop drops the ghost later.
       asteroid.triggerShatterAnimation()
+      this.maybeSpawnDiamond(asteroid.getPosition())
 
       // Create explosion effect - red/orange for missile impact
       this.particleSystem.createExplosion(asteroid.getPosition(), 0xff3300, 25)
@@ -5359,6 +5491,7 @@ export class Game {
 
       // Chance to spawn buildup or power-up when asteroid is destroyed
       this.spawnBuildupOrPowerUp(asteroid.getPosition())
+      this.maybeSpawnDiamond(asteroid.getPosition())
       // Level completion check is handled in checkForLevelCompletion() at end of update()
     } else {
       // Asteroid still alive - create hit effect
