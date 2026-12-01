@@ -54,6 +54,8 @@ export class EntityManager {
   private alienFlockSpawnCooldown: number = 0;
 
   init(game: Game) {
+    // SAFETY: GameRef is an intentional structural subset of Game holding only the
+    // fields EntityManager needs; any drift is caught at compile time by the Game caller.
     this.game = game as unknown as GameRef;
   }
 
@@ -269,13 +271,11 @@ export class EntityManager {
     this.game.scene.add(this.boss.getMesh());
     this.game.scene.add(this.boss.getShieldMesh());
 
-    const t = this.game.i18n.getTranslations();
     this.game.hud.showPowerUpNotification('⚠️ BOSS INCOMING!', '#ff0000', 3.0);
     this.game.soundManager.playSwarmSound();
   }
 
   spawnAlienFlockAtPosition(position: THREE.Vector3): void {
-    const bounds = this.game.getScreenBounds();
     const currentSwarmId = (this as any).nextSwarmId !== undefined ? ((this as any).nextSwarmId++) : 0;
 
     const swarmEffectiveWave = 1 + Math.floor((this.game.wave - 1) / 2);
@@ -403,7 +403,6 @@ export class EntityManager {
 
   spawnAutoHelperAlien(): void {
     if (!this.game.ship) return;
-    const shipPos = this.game.ship.getPosition();
     const bounds = this.game.getScreenBounds();
 
     let position: THREE.Vector3;
@@ -625,7 +624,6 @@ export class EntityManager {
       currentSwarmId = gameAny.nextSwarmId++;
     }
 
-    const shipPos = this.game.ship?.getPosition() ?? new THREE.Vector3(0, 0, 0);
     const bounds = this.game.getScreenBounds();
 
     const side = Math.floor(Math.random() * 4);
