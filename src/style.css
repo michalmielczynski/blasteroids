@@ -204,6 +204,17 @@ button:focus-visible {
 }
 
 .welcome-pilot {
+  font-family: 'Orbitron', sans-serif;
+  background: transparent;
+  border: none;
+  border-bottom: 1px dashed rgba(255, 215, 0, 0.5);
+  outline: none;
+  text-align: center;
+  letter-spacing: 0.15em;
+  text-transform: uppercase;
+  width: min(320px, 60vw);
+  color: #ffd700;
+  text-shadow: 0 0 10px rgba(255, 215, 0, 0.6);
   font-size: 1.4em;
   color: #ffd700;
   text-shadow: 0 0 10px rgba(255, 215, 0, 0.6);

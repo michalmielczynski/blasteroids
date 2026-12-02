@@ -15,7 +15,7 @@
       <div id="welcome-screen">
         <div class="welcome-content">
           <h1 class="welcome-title">BLASTEROIDS</h1>
-          <p class="welcome-pilot" id="welcome-pilot"></p>
+          <input id="welcome-pilot" class="welcome-pilot" type="text" maxlength="10" spellcheck="false" autocomplete="off" placeholder="PILOT" />
           <p class="welcome-subtitle">CLICK TO START</p>
         </div>
         <div class="welcome-controls">
@@ -43,13 +43,6 @@
           <div class="hof-deco-line"></div>
         </div>
       </div>
-      <div id="welcome-name-overlay" class="welcome-name-overlay" style="display: none;">
-        <div class="welcome-name-dialog">
-          <h2 class="welcome-name-title">WHO'S FLYING?</h2>
-          <input type="text" id="welcome-name-input" maxlength="10" placeholder="PILOT" />
-          <button id="welcome-name-save" class="welcome-name-btn">START</button>
-        </div>
-      </div>
       <div id="highscore-name-overlay" class="highscore-overlay" style="display: none;">
         <div class="highscore-dialog">
           <h2 class="highscore-title">HIGH SCORE</h2>
@@ -63,53 +56,6 @@
       </div>
     </div>
     <style>
-      .welcome-name-overlay {
-        position: fixed;
-        top: 0; left: 0; width: 100vw; height: 100vh;
-        background: rgba(0, 0, 17, 0.85);
-        display: flex; align-items: center; justify-content: center;
-        z-index: 4000;
-      }
-      .welcome-name-dialog {
-        text-align: center;
-        padding: clamp(24px, 5vw, 44px);
-        border: 1px solid rgba(0, 255, 255, 0.3);
-        background: rgba(0, 10, 30, 0.95);
-        box-shadow: 0 0 40px rgba(0, 255, 255, 0.15), inset 0 0 30px rgba(0, 255, 255, 0.05);
-        display: flex; flex-direction: column; gap: 14px; align-items: center;
-      }
-      .welcome-name-title {
-        font-family: 'Orbitron', sans-serif;
-        font-size: clamp(18px, 4vw, 32px);
-        letter-spacing: 0.15em;
-        color: #0ff;
-        text-shadow: 0 0 12px rgba(0, 255, 255, 0.6);
-        margin: 0;
-      }
-      .welcome-name-dialog input {
-        font-family: 'Orbitron', sans-serif;
-        font-size: clamp(16px, 3vw, 24px);
-        text-transform: uppercase;
-        letter-spacing: 0.2em;
-        background: rgba(0, 0, 20, 0.8);
-        color: #0ff;
-        border: 1px solid rgba(0, 255, 255, 0.5);
-        padding: 10px 14px;
-        width: 220px;
-        text-align: center;
-        outline: none;
-      }
-      .welcome-name-btn {
-        font-family: 'Orbitron', sans-serif;
-        font-size: clamp(14px, 2.5vw, 20px);
-        letter-spacing: 0.2em;
-        background: transparent;
-        color: #0f0;
-        border: 1px solid rgba(0, 255, 0, 0.5);
-        padding: 10px 28px;
-        cursor: pointer;
-      }
-      .welcome-name-btn:hover { background: rgba(0, 255, 0, 0.1); }
       .highscore-overlay {
         position: fixed;
         top: 0;

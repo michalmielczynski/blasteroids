@@ -340,16 +340,14 @@ export class Game {
     const welcomeScreen = document.getElementById('welcome-screen')
     if (welcomeScreen) {
       this.welcomeScreenClickHandler = () => {
-        const wName = document.getElementById('welcome-name-overlay')
-        if (wName && wName.style.display !== 'none') return
+        if (document.activeElement instanceof HTMLInputElement) return
         this.startGame()
       }
       welcomeScreen.addEventListener('click', this.welcomeScreenClickHandler)
       this.welcomeScreenKeyHandler = (event: KeyboardEvent) => {
         const ws = document.getElementById('welcome-screen')
-        const wName = document.getElementById('welcome-name-overlay')
         if (!ws || ws.classList.contains('hidden')) return
-        if (wName && wName.style.display !== 'none') return
+        if (document.activeElement instanceof HTMLInputElement) return
         if (event.code === 'Space' || event.code === 'Enter') {
           event.preventDefault()
           this.startGame()
@@ -358,26 +356,30 @@ export class Game {
       window.addEventListener('keydown', this.welcomeScreenKeyHandler)
     }
 
-    // Fresh-launch pilot name prompt: only when no name is stored yet. Bench
-    // mode skips it entirely (auto-start must not stall on a dialog).
-    const welcomeNameOverlay = document.getElementById('welcome-name-overlay')
-    if (welcomeNameOverlay) {
+    // Welcome-screen pilot-name field: editable at any time. Bench mode skips
+    // the auto-focus entirely (auto-start must not stall on a dialog).
+    const welcomePilot = document.getElementById('welcome-pilot') as HTMLInputElement | null
+    if (welcomePilot) {
+      welcomePilot.value = this.highScoreManager.getPilotName() || ''
+      const commitPilotName = () => {
+        const name = welcomePilot.value.trim().toUpperCase()
+        if (name) this.highScoreManager.setPilotName(name)
+        welcomePilot.value = this.highScoreManager.getPilotName() || ''
+      }
+      welcomePilot.addEventListener('change', commitPilotName)
+      welcomePilot.addEventListener('blur', commitPilotName)
+      welcomePilot.addEventListener('keydown', (e) => {
+        e.stopPropagation()
+        if (e.key === 'Enter') {
+          commitPilotName()
+          welcomePilot.blur()
+          this.startGame()
+        }
+      })
+      welcomePilot.addEventListener('click', (e) => e.stopPropagation())
       const isBench = (() => { const p = new URLSearchParams(window.location.search).get('bench'); return !!p && p !== 'off' })()
       if (!isBench && !this.highScoreManager.getPilotName()) {
-        welcomeNameOverlay.style.display = 'flex'
-        const input = welcomeNameOverlay.querySelector('#welcome-name-input') as HTMLInputElement | null
-        const save = () => {
-          const name = input?.value.trim().toUpperCase() || 'PILOT'
-          this.highScoreManager.setPilotName(name)
-          this.updateWelcomePilotName()
-          welcomeNameOverlay.style.display = 'none'
-          this.hud.updateHighScoreDisplay(this.highScoreManager.getTopScores())
-        }
-        input?.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter') { e.preventDefault(); save() }
-          e.stopPropagation()
-        })
-        welcomeNameOverlay.querySelector('#welcome-name-save')?.addEventListener('click', save)
+        welcomePilot.focus()
       }
     }
 
@@ -801,7 +803,12 @@ export class Game {
     const el = document.getElementById('welcome-pilot') as HTMLElement | null
     if (!el) return
     const name = this.highScoreManager.getPilotName()
-    el.textContent = name ? `PILOT: ${name}` : ''
+    const elInput = el as HTMLInputElement
+    if (typeof elInput.value === 'string') {
+      elInput.value = name || ''
+    } else {
+      el.textContent = name ? `PILOT: ${name}` : ''
+    }
   }
 
   private onWindowResize() {
