@@ -61,6 +61,11 @@ export class Game {
   private diamonds: Diamond[] = []
   private firstDiamondSpawned = false
   private diamondPendingForWave = false
+  // The one rock this wave hides its diamond in, plus the spawn slot it is
+  // assigned to and how many slots have been filled so far.
+  private diamondCarrier: Asteroid | null = null
+  private diamondCarrierSlot = -1
+  private asteroidSlotsSpawned = 0
   private testPowerUpKind: 'shield' | 'rotatingWeapon' = 'shield'
    private bombs: Bomb[] = []
    private buildups: Buildup[] = []
@@ -793,7 +798,10 @@ export class Game {
     this.progressingToNextLevel = false
 
     this.firstDiamondSpawned = false
-    
+    this.diamondCarrier = null
+    this.diamondCarrierSlot = -1
+    this.asteroidSlotsSpawned = 0
+
     // Show big "LEVEL X" announcement
     this.hud.showLevelAnnouncement(this.wave)
 
@@ -817,7 +825,8 @@ export class Game {
 
     // Diamond policy: level 1 and boss levels always carry one (feature discovery
     // and the boss fight's own bonus); other levels roll ~1 in 4. On a pending
-    // wave the first broken asteroid drops the diamond.
+    // wave the diamond is not a drop from whatever rock breaks first - one named
+    // rock hides it invisibly, and only that rock's death bursts it out.
     this.diamondPendingForWave = this.wave === 1 || isBossWave || Math.random() < 0.25
 
     // Boss levels have no rocks to hide it in, so the diamond is on screen from
@@ -839,6 +848,7 @@ export class Game {
     if (!isBossWave) {
       // Progressive difficulty: more asteroids each wave (exciting growth)
       const asteroidCount = 3 + Math.floor(this.wave * 1.2) // More aggressive growth for excitement
+      this.diamondCarrierSlot = this.pickDiamondCarrierSlot(asteroidCount)
       const bounds = this.getScreenBounds()
 
       // Calculate safe distance based on asteroid difficulty (even waves only)
@@ -913,8 +923,25 @@ export class Game {
 
     const asteroid = new Asteroid('xlarge', position, this.wave, false)
     asteroid.enableWarpIn()
+    if (this.asteroidSlotsSpawned === this.diamondCarrierSlot) {
+      asteroid.markDiamondCarrier()
+      this.diamondCarrier = asteroid
+    }
+    this.asteroidSlotsSpawned++
     this.asteroids.push(asteroid)
     this.scene.add(asteroid.getMesh())
+  }
+
+  /**
+   * Which of the wave's rocks gets to hide the diamond. The first rock to spawn
+   * is skipped on purpose: it is the one every player shoots first, and a bonus
+   * that lands within the opening volley is a footnote, not a find. The last
+   * slot is fair game, so on a small wave the hunt can run the whole level.
+   */
+  private pickDiamondCarrierSlot(asteroidCount: number): number {
+    if (!this.diamondPendingForWave) return -1
+    if (asteroidCount < 2) return 0
+    return 1 + Math.floor(Math.random() * (asteroidCount - 1))
   }
 
   private spawnBoss() {
@@ -3443,7 +3470,7 @@ export class Game {
         // Destroy asteroid: it collapses (visual ghost) so the blast does not
         // make a whole ring of rocks vanish on one frame
         asteroid.triggerShatterAnimation()
-        this.maybeSpawnDiamond(asteroid.getPosition())
+        this.maybeSpawnDiamond(asteroid)
 
         // Add score with multiplier (half points for bomb kills)
         let baseScore = 5 // Default fallback
@@ -3856,11 +3883,15 @@ export class Game {
     }
   }
 
-  // Rare lucky-spawn: an asteroid collapses into a Diamond, one per level at most.
-  private maybeSpawnDiamond(position: THREE.Vector3): void {
+  /**
+   * The wave's diamond lives inside one specific rock (see pickDiamondCarrierSlot).
+   * Only that rock's death lets it out; every other collapse is an ordinary rock.
+   */
+  private maybeSpawnDiamond(asteroid: Asteroid): void {
     if (this.firstDiamondSpawned) return
     if (!this.diamondPendingForWave) return
-    this.addDiamond(position)
+    if (asteroid !== this.diamondCarrier) return
+    this.addDiamond(asteroid.getPosition())
   }
 
   private addDiamond(position: THREE.Vector3): void {
@@ -3940,7 +3971,7 @@ export class Game {
       const destroyed = asteroid.takeDamage(1, new THREE.Vector3(dirX * 12, dirY * 12, 0))
       if (destroyed) {
         asteroid.triggerShatterAnimation()
-        this.maybeSpawnDiamond(pos)
+        this.maybeSpawnDiamond(asteroid)
         this.particleSystem.createExplosion(pos, 0x00ffff, 20)
         this.visualEffects.createFlashLight(pos, 0x00ffff, 60, 0.2)
         this.soundManager.playPositionalSfx('explosion', pos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
@@ -4255,7 +4286,7 @@ export class Game {
     // The rock collapses (visual ghost, see triggerShatterAnimation) instead of
     // blinking out; the update loop removes the mesh when the collapse ends.
     asteroid.triggerShatterAnimation()
-    this.maybeSpawnDiamond(asteroid.getPosition())
+    this.maybeSpawnDiamond(asteroid)
 
     // Create large explosion effect
     this.particleSystem.createExplosion(asteroid.getPosition(), 0xffaa00, 18)
@@ -4367,7 +4398,7 @@ export class Game {
 
       // Chance to spawn buildup or power-up when asteroid is destroyed
       this.spawnBuildupOrPowerUp(asteroid.getPosition())
-      this.maybeSpawnDiamond(asteroid.getPosition())
+      this.maybeSpawnDiamond(asteroid)
       // Level completion check is handled in checkForLevelCompletion() at end of update()
     } else {
       // Asteroid still alive - create smaller hit effect
@@ -4387,6 +4418,8 @@ export class Game {
    * instead of one rock coming apart.
    */
   private splitAsteroid(asteroid: Asteroid, burstDir?: THREE.Vector3) {
+    // A carrier rock is not split - it becomes a diamond.
+    if (asteroid.isDiamondCarrierRock()) return
     const position = asteroid.getPosition()
     const parentVelocity = asteroid.getVelocityOut(this.cachedSplitParentVel)
     const size = asteroid.getSize()
@@ -5313,7 +5346,7 @@ export class Game {
       // The rock collapses into its fragments (visual ghost, see
       // triggerShatterAnimation) instead of disappearing in one frame.
       asteroid.triggerShatterAnimation()
-      this.maybeSpawnDiamond(asteroid.getPosition())
+      this.maybeSpawnDiamond(asteroid)
 
       // Create explosion effect
       this.particleSystem.createExplosion(asteroid.getPosition(), 0xff6600, 20)
@@ -5450,7 +5483,7 @@ export class Game {
       // Collapse into the fragments rather than blinking out (see
       // triggerShatterAnimation); the update loop drops the ghost later.
       asteroid.triggerShatterAnimation()
-      this.maybeSpawnDiamond(asteroid.getPosition())
+      this.maybeSpawnDiamond(asteroid)
 
       // Create explosion effect - red/orange for missile impact
       this.particleSystem.createExplosion(asteroid.getPosition(), 0xff3300, 25)
@@ -5491,7 +5524,7 @@ export class Game {
 
       // Chance to spawn buildup or power-up when asteroid is destroyed
       this.spawnBuildupOrPowerUp(asteroid.getPosition())
-      this.maybeSpawnDiamond(asteroid.getPosition())
+      this.maybeSpawnDiamond(asteroid)
       // Level completion check is handled in checkForLevelCompletion() at end of update()
     } else {
       // Asteroid still alive - create hit effect

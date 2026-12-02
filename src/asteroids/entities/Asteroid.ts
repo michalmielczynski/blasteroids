@@ -177,6 +177,7 @@ export class Asteroid extends Entity {
   private splitDuration: number = 0.26 // 0.26 second grow-in of a fresh fragment
   private emissiveHex: number = 0x4A3322 // Resting emissive color for this wave
   private hitFlashTimer: number = 0 // Replaces the per-hit setTimeout + palette array
+  private isDiamondCarrier: boolean = false
   private animTime: number = 0 // Local clock (avoids a performance.now() call per frame)
 
   // `enableWarpIn` is kept for call-site compatibility; the warp-in is started
@@ -420,6 +421,14 @@ export class Asteroid extends Entity {
   /**
    * Check if asteroid is currently dying (to skip collision detection)
    */
+  public markDiamondCarrier(): void {
+    this.isDiamondCarrier = true
+  }
+
+  public isDiamondCarrierRock(): boolean {
+    return this.isDiamondCarrier
+  }
+
   public isDyingNow(): boolean {
     return this.isDying
   }
@@ -600,6 +609,7 @@ export class Asteroid extends Entity {
 
     // Subtle pulsing emissive effect
     const pulse = Math.sin(this.animTime * this.pulseSpeed + this.pulseOffset) * 0.5 + 0.5
+    this.material.emissive.setHex(this.emissiveHex)
     this.material.emissiveIntensity = 0.1 + pulse * 0.15 // Oscillates between 0.1 and 0.25 (more subtle)
 
     // Update mesh position (x, y only - z is handled by warp animation)
