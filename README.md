@@ -59,7 +59,33 @@ npm run test:e2e   # Playwright e2e
 
 ## Deploy
 
-Static bundle + `/api/hof` Pages Function, deployed to Cloudflare Pages via the **Cloudflare Pages → Builds** flow or `wrangler pages deploy dist` (KV namespace bound to the project as `HOF_KV`). Preview deployments are created per commit; the production domain is `blasteroids-1ns.pages.dev`.
+The static bundle lives in `dist/` and the shared Hall of Fame is a **Pages
+Function** at `functions/api/hof.js` backed by a KV namespace bound to the
+project as `HOF_KV`.
+
+**Recommended: Cloudflare Pages → Builds (Git integration).** The Git flow
+reads `functions/` from the repo automatically and deploys on every push to
+`main`; the production domain is `blasteroids-1ns.pages.dev`. This is the only
+flow that ships `functions/` with no extra flags.
+
+Before the first deploy, create the namespace and bind it to the project:
+
+```bash
+wrangler kv namespace create HOF_KV          # note the returned id
+wrangler pages project list                   # confirm the project name
+# then in Dashboard -> Pages -> <project> -> Settings -> Functions -> KV namespace bindings:
+#   Variable name: HOF_KV   ->   the namespace you just created
+```
+
+> `wrangler pages deploy dist` (v4) has **no `--functions` flag**, so a bare
+> CLI deploy can ship the static bundle **without** `/api/hof` — the client
+> then silently falls back to the seed aliens and no user scores appear. If you
+> must deploy from the CLI, verify `/api/hof` responds after the deploy, or use
+> the Git-integration flow.
+
+A missing `HOF_KV` binding now returns a `500 {"error":"HOF_KV KV namespace is
+not bound..."}` from `/api/hof` instead of an empty table, so misconfiguration
+is visible rather than mistaken for "no scores yet".
 
 ## Repository layout
 

@@ -49,14 +49,18 @@ function sanitizeScore(score) {
 }
 
 async function load(env) {
-  try {
-    const parsed = await env.HOF_KV.get(KEY, 'json')
-    return Array.isArray(parsed)
-      ? parsed.filter((e) => e && typeof e.name === 'string' && Number.isFinite(e.score))
-      : []
-  } catch {
-    return []
+  // A missing binding must surface as a loud 500, not a silent empty table:
+  // otherwise "HOF_KV not bound" is indistinguishable from "nobody scored yet"
+  // and the welcome-screen HOF shows only the seed aliens forever.
+  if (!env || !env.HOF_KV) {
+    throw new Error('HOF_KV KV namespace is not bound to this Pages project')
   }
+  // .get() resolves to null when the key is absent (first run) - that is the
+  // legitimate empty table, distinct from a binding/read error which throws.
+  const parsed = await env.HOF_KV.get(KEY, 'json')
+  return Array.isArray(parsed)
+    ? parsed.filter((e) => e && typeof e.name === 'string' && Number.isFinite(e.score))
+    : []
 }
 
 /** The table a player should see: stored rows merged with the seeds. */
