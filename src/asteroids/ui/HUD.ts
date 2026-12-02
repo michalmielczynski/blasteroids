@@ -393,16 +393,6 @@ export class HUD {
     this.highScoreElement.textContent = `${t.highscores.topScores}: ${top.score} (${top.name})`
   }
 
-  // Only hides the name-entry overlay; the score/name are already stored by
-  // HighScoreManager in the caller, hence the ignored parameters.
-  public saveHighScoreName(_score: number, _name: string): void {
-    // This is called from Game.ts after the user enters their name
-    const overlay = document.getElementById('highscore-name-overlay') as HTMLElement | null
-    if (overlay) {
-      overlay.style.display = 'none'
-    }
-  }
-
   public showWelcomeHallOfFame(scores: Array<{name: string, score: number, date: string}>) {
     const el = document.getElementById('hof-screen') as HTMLElement | null
     if (!el || scores.length === 0) return

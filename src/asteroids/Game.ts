@@ -97,7 +97,6 @@ export class Game {
   private lives: number = 3
   private wave: number = 1
   private gameOver: boolean = false
-  private pendingGameOver: boolean = false // defer showGameOver until name entry done
   private paused: boolean = false
   private gameStarted: boolean = false
   private lastTime: number = 0
@@ -359,10 +358,15 @@ export class Game {
     // the auto-focus entirely (auto-start must not stall on a dialog).
     const welcomePilot = document.getElementById('welcome-pilot') as HTMLInputElement | null
     if (welcomePilot) {
-      welcomePilot.value = this.highScoreManager.getPilotName() || ''
+      const savedPilot = this.highScoreManager.getPilotName()
+      welcomePilot.value = savedPilot || ''
       const commitPilotName = () => {
         const name = welcomePilot.value.trim().toUpperCase()
-        if (name) this.highScoreManager.setPilotName(name)
+        if (name) {
+          this.highScoreManager.setPilotName(name)
+          // Asked once: once a pilot name is on record, the input never shows again.
+          welcomePilot.style.display = 'none'
+        }
         welcomePilot.value = this.highScoreManager.getPilotName() || ''
       }
       welcomePilot.addEventListener('change', commitPilotName)
@@ -377,7 +381,10 @@ export class Game {
       })
       welcomePilot.addEventListener('click', (e) => e.stopPropagation())
       const isBench = (() => { const p = new URLSearchParams(window.location.search).get('bench'); return !!p && p !== 'off' })()
-      if (!isBench && !this.highScoreManager.getPilotName()) {
+      if (savedPilot) {
+        // Already named on an earlier visit: skip the prompt entirely.
+        welcomePilot.style.display = 'none'
+      } else if (!isBench) {
         welcomePilot.focus()
       }
     }
@@ -478,79 +485,8 @@ export class Game {
     })
     void this.highScoreManager.refresh()
 
-    // Set up high score name prompt callback
-    this.highScoreManager.setOnNamePrompt((_score: number) => {
-      const overlay = document.getElementById('highscore-name-overlay') as HTMLElement | null
-      if (!overlay) {
-        // No prompt to answer - write the score under the default name rather
-        // than leaving it staged forever.
-        this.highScoreManager.commitPendingScore()
-        return
-      }
-      overlay.style.display = 'flex'
-      const input = overlay.querySelector('#highscore-name-input') as HTMLInputElement | null
-      if (input) {
-        // Pre-fill with last saved pilot name, or default
-        input.value = this.highScoreManager.getPilotName() || this.highScoreManager.getDefaultName()
-        input.focus()
-      }
-    })
-
-    // Set up high score name save/cancel handlers
-    const hsOverlay = document.getElementById('highscore-name-overlay')
-    if (hsOverlay) {
-      const saveBtn = hsOverlay.querySelector('#highscore-save-btn') as HTMLElement | null
-      const cancelBtn = hsOverlay.querySelector('#highscore-cancel-btn') as HTMLElement | null
-      const input = hsOverlay.querySelector('#highscore-name-input') as HTMLInputElement | null
-
-      if (saveBtn) {
-        saveBtn.addEventListener('click', () => {
-          const name = input?.value.trim() || 'PILOT'
-          this.highScoreManager.setPilotName(name)
-          // Server POST is fire-and-forget; the table callback re-renders.
-          void this.highScoreManager.submit(name)
-          this.hud.saveHighScoreName(this.score, name)
-          // Show game over screen after name entry
-          if (this.pendingGameOver) {
-            this.pendingGameOver = false
-            // Give the POST a beat before showing the final table.
-            setTimeout(() => {
-              this.hud.showGameOver(this.score, true, this.highScoreManager.getTopScores())
-            }, 300)
-          }
-        })
-      }
-
-      if (cancelBtn) {
-        cancelBtn.addEventListener('click', () => {
-          // Declining to sign the score still records it, under the default
-          // name - the run was good enough to make the table.
-          this.highScoreManager.commitPendingScore()
-          const overlay = document.getElementById('highscore-name-overlay') as HTMLElement | null
-          if (overlay) {
-            overlay.style.display = 'none'
-          }
-          this.hud.updateHighScoreDisplay(this.highScoreManager.getTopScores())
-          // Show game over screen after cancelling name entry
-          if (this.pendingGameOver) {
-            this.pendingGameOver = false
-            setTimeout(() => {
-              this.hud.showGameOver(this.score, true, this.highScoreManager.getTopScores())
-            }, 300)
-          }
-        })
-      }
-
-      if (input) {
-        input.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter') {
-            saveBtn?.click()
-          } else if (e.key === 'Escape') {
-            cancelBtn?.click()
-          }
-        })
-      }
-    }
+    // Classic Hall of Fame: the pilot name is captured once on the welcome
+    // screen, so game over submits under it directly - no name overlay here.
 
     // Initialize high score display
     this.hud.updateHighScoreDisplay(this.highScoreManager.getTopScores())
@@ -3859,18 +3795,27 @@ export class Game {
 
     // Exit fullscreen — browser blocks input focus on overlays in fullscreen mode
     if (document.fullscreenElement) {
-      document.exitFullscreen()
-      document.body.style.cursor = 'default'
+      this.exitFullscreenForOverlay()
     }
 
-    const isHighScore = this.highScoreManager.save(this.score)
-    if (isHighScore) {
-      // Name prompt overlay appeared — defer HOF until player confirms name
-      this.pendingGameOver = true
+    // Classic HOF: the name was taken on the welcome screen, so a qualifying
+    // run is posted under it and the screen jumps straight to the updated
+    // table with the player's rank - no second name prompt.
+    const pilot = this.highScoreManager.getPilotName() || this.highScoreManager.getDefaultName()
+    const qualified = this.highScoreManager.save(this.score)
+    if (qualified) {
+      void this.highScoreManager.submit(pilot).then(() => {
+        this.hud.showGameOver(this.score, true, this.highScoreManager.getTopScores())
+      })
     } else {
-      const topScores = this.highScoreManager.getTopScores()
-      this.hud.showGameOver(this.score, false, topScores)
+      this.hud.showGameOver(this.score, false, this.highScoreManager.getTopScores())
     }
+  }
+
+  /** Leave fullscreen so an overlay can hold input focus (browsers block it otherwise). */
+  private exitFullscreenForOverlay(): void {
+    document.exitFullscreen()
+    document.body.style.cursor = 'default'
   }
 
   private clearLevel() {
@@ -4296,9 +4241,7 @@ export class Game {
     this.soundManager.playPositionalSfx('explosion', collisionPos.x + this.PLAYFIELD_WIDTH / 2, this.PLAYFIELD_WIDTH)
 
     if (this.lives <= 0) {
-      this.gameOver = true
-      this.highScoreManager.save(this.score)
-      this.hud.showGameOver(this.score, false, this.highScoreManager.getTopScores())
+      this.triggerGameOver()
     } else {
       // Reset ship position and play respawn sound
       this.ship.reset()
@@ -4365,9 +4308,7 @@ export class Game {
       this.soundManager.playDeath()
 
         if (this.lives <= 0) {
-          this.gameOver = true
-          this.highScoreManager.save(this.score)
-          this.hud.showGameOver(this.score, false, this.highScoreManager.getTopScores())
+          this.triggerGameOver()
         } else {
           // Reset ship position and play respawn sound
           this.ship.reset()
@@ -5372,9 +5313,7 @@ export class Game {
     this.soundManager.playDeath()
 
     if (this.lives <= 0) {
-      this.gameOver = true
-      this.highScoreManager.save(this.score)
-      this.hud.showGameOver(this.score, false, this.highScoreManager.getTopScores())
+      this.triggerGameOver()
     } else {
       this.ship.reset()
       const respawnTimer = setTimeout(() => {
