@@ -19,6 +19,7 @@ interface SwarmConfig {
   readonly fireRate: number // Shots per second (0 if can't fire)
   readonly bulletSpeed: number // Speed of bullets
   readonly bulletColor: number // Color of bullets
+  readonly waveFire: boolean // Whether this type fires the one synchronized 3-shot volley
 }
 
 // Configs are immutable and depend only on the swarm type, so one shared table
@@ -34,7 +35,8 @@ const SWARM_CONFIGS: Record<SwarmType, SwarmConfig> = {
     canFire: false,
     fireRate: 0,
     bulletSpeed: 0,
-    bulletColor: 0x00ffff
+    bulletColor: 0x00ffff,
+    waveFire: false,
   },
   // Waves 3-6: Green - medium size, faster (BUFFED)
   fighter: {
@@ -46,7 +48,8 @@ const SWARM_CONFIGS: Record<SwarmType, SwarmConfig> = {
     canFire: true,
     fireRate: 0.7,           // Fire more often (was 0.5)
     bulletSpeed: 7,          // Faster bullets (was 6)
-    bulletColor: 0x00ff00
+    bulletColor: 0x00ff00,
+    waveFire: false,
   },
   // Waves 4-9: Orange - MUCH FASTER AND AGGRESSIVE!
   assault: {
@@ -58,7 +61,8 @@ const SWARM_CONFIGS: Record<SwarmType, SwarmConfig> = {
     canFire: true,
     fireRate: 1.2,           // Fires faster (was 0.8)
     bulletSpeed: 8,          // Faster bullets (was 7)
-    bulletColor: 0xff6600
+    bulletColor: 0xff6600,
+    waveFire: true,
   },
   // Waves 4+: Magenta/purple - INSANELY fast and deadly
   elite: {
@@ -70,7 +74,8 @@ const SWARM_CONFIGS: Record<SwarmType, SwarmConfig> = {
     canFire: true,
     fireRate: 1.8,           // Rapid fire (was 1.2)
     bulletSpeed: 10,         // Very fast bullets (was 8)
-    bulletColor: 0xff00ff
+    bulletColor: 0xff00ff,
+    waveFire: true,
   },
   // Waves 5+: Yellow/gold - intelligent, tactical, freeze specialist
   interceptor: {
@@ -82,7 +87,8 @@ const SWARM_CONFIGS: Record<SwarmType, SwarmConfig> = {
     canFire: false,          // Doesn't fire regular bullets
     fireRate: 0,             // Only fires torpedos
     bulletSpeed: 0,
-    bulletColor: 0xffff00
+    bulletColor: 0xffff00,
+    waveFire: false,
   }
 }
 
@@ -277,6 +283,14 @@ export class AlienFlock extends Entity {
   private pattern: FlockPattern
   private swarmType: SwarmType
   private age: number = 0
+  // Exit phase: a swarm that finished its route does not get deleted where it
+  // stands, it powers down and drifts out (see beginRetire()).
+  private isRetiring: boolean = false
+  private retireProgress: number = 0
+  private readonly retireDuration: number = 0.55
+  // Last second of life: the ships blanch. Without it a swarm whose time is up
+  // just stops being there, which reads as a bug, not as a departure.
+  private static readonly LEAVE_WARNING = 1.0
   private maxAge: number = 15
   private readonly originalFormationSize: number // PERMANENT - never changes
   private readonly originalFormationIndex: number // PERMANENT - never changes
@@ -1048,6 +1062,25 @@ export class AlienFlock extends Entity {
   public update(deltaTime: number, _targetPosition: THREE.Vector3, _formationIndex: number, _totalInFormation: number) {
     this.age += deltaTime
 
+    // Power down when the route is flown or the safety age is over, instead of
+    // popping out of existence on the frame the check first passes.
+    if (!this.isRetiring && (this.hasFlownRoute() || this.age > this.maxAge * 2)) {
+      this.beginRetire()
+    }
+    // Time-up warning, same language as the diamond's last three seconds.
+    if (!this.isRetiring && this.age > this.maxAge - AlienFlock.LEAVE_WARNING) {
+      this.material.emissiveIntensity = 0.3 + Math.abs(Math.sin(this.age * 18)) * 2.2
+    }
+
+    if (this.isRetiring && this.retireProgress < 1) {
+      this.retireProgress = Math.min(1, this.retireProgress + deltaTime / this.retireDuration)
+      // Glide away from the arena centre so the swarm reads as leaving, not
+      // as being garbage-collected.
+      const len = Math.hypot(this.centerPosition.x, this.centerPosition.y) || 1
+      this.centerPosition.x += (this.centerPosition.x / len) * 14 * deltaTime
+      this.centerPosition.y += (this.centerPosition.y / len) * 14 * deltaTime
+    }
+
     // Update fire timer
     if (this.config.canFire && this.currentWave >= 3) {
       this.fireTimer += deltaTime
@@ -1133,7 +1166,20 @@ export class AlienFlock extends Entity {
     const pathScale = 1.0 + Math.abs(pathPulse) * 0.15 // Smaller path influence (was 0.3)
 
     // Final scale combines both wave systems
-    const finalScale = sizeMultiplier * pathScale
+    let finalScale = sizeMultiplier * pathScale
+
+    // Retiring: cave in like a collapsing rock (quadratic, so most of the
+    // shrink happens at the end and the ship stays readable while it flickers)
+    // and flare the hull - the accent material is shared per swarm type and
+    // must stay untouched, so the tell goes on this ship's own material.
+    if (this.isRetiring) {
+      const t = this.retireProgress
+      const collapse = (1 - t) * (1 - t)
+      finalScale *= collapse
+      this.mesh.rotation.z += deltaTime * 6 * t
+      const flicker = 1 + Math.sin(t * 42) * 0.5
+      this.material.emissiveIntensity = (0.3 + pulse * this.colorPulse.intensity) + t * 2.4 * flicker
+    }
 
     this.mesh.scale.set(finalScale, finalScale, finalScale)
 
@@ -1170,6 +1216,10 @@ export class AlienFlock extends Entity {
       0, // no long range level
       this.config.bulletSpeed
     )
+  }
+
+  public isWaveFireSwarm(): boolean {
+    return this.config.waveFire
   }
 
   // Fire a single torpedo from this individual ship
@@ -1258,18 +1308,28 @@ export class AlienFlock extends Entity {
     this.centerPosition.y += avoidanceForce.y * deltaTime * 0.3
   }
 
+  /** True once the exit animation has finished - only then is it safe to drop. */
   public shouldRemove(): boolean {
-    // Safety net: remove flocks that have exceeded max age to prevent permanent ghosts
-    if (this.age > this.maxAge * 2) {
-      return true
-    }
+    return this.retireProgress >= 1.0
+  }
 
-    // Remove flocks that have completed their Bezier path and are no longer moving
-    if (this.pathCurve && this.pathProgress >= 1.0) {
-      return true
-    }
+  /** Whether the route is flown and the swarm is done with its pass. */
+  private hasFlownRoute(): boolean {
+    return !!this.pathCurve && this.pathProgress >= 1.0
+  }
 
-    return false
+  /**
+   * Start the exit. Idempotent, and callable from outside so the game can end a
+   * swarm on its own terms (level clear) instead of deleting live objects.
+   */
+  public beginRetire(): void {
+    if (this.isRetiring) return
+    this.isRetiring = true
+    this.retireProgress = 0
+  }
+
+  public isRetiringNow(): boolean {
+    return this.isRetiring
   }
 
   public getAge(): number {
