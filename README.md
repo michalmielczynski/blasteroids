@@ -5,7 +5,7 @@
 > diamonds — wrapped in a modern 3D engine and an 8-bit soundtrack that lives rent-free in
 > your head.
 
-<video src="https://github.com/michalmielczynski/blasteroids/releases/download/v0.1.0/gameplay.mp4" controls muted loop playsinline width="100%">Your browser does not support the video tag.</video>
+![Blasteroids gameplay](https://github.com/michalmielczynski/blasteroids/releases/download/v0.1.0/gameplay.mp4)
 
 **Play now, no install:** <https://blasteroids-1ns.pages.dev/>
 
