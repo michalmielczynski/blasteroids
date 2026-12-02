@@ -38,6 +38,19 @@ export class SoundManager {
   // Persistent looping thrust voice: playThrust() is called every frame while accelerating
   private thrustVoice: { source: AudioBufferSourceNode; filter: BiquadFilterNode; gain: GainNode } | null = null;
   private thrustNextUpdate = 0;
+  // Persistent welder-buzz voice for the laser beam (see playLaserBeam)
+  private laserVoice: {
+    buzz: OscillatorNode;
+    lfo: OscillatorNode;
+    lfoDepth: GainNode;
+    body: BiquadFilterNode;
+    edge: BiquadFilterNode;
+    crackle: BiquadFilterNode;
+    crackleGain: GainNode;
+    gain: GainNode;
+    crackleSource: AudioBufferSourceNode;
+  } | null = null;
+  private laserNextUpdate = 0;
 
   // Dynamic music intensity tracking
   private currentDangerLevel: number = 0;
@@ -1656,32 +1669,101 @@ export class SoundManager {
   }
 
   // Sharp laser-beam charge/discharge - clean and instant
+  /**
+   * Welder buzz for the laser beam. applyLaserBeam() calls this ~10x/s for as
+   * long as the beam is live, so - like playThrust() - ONE persistent graph is
+   * driven instead of a fresh zap per tick. The texture of an arc welder:
+   *  - a mains-like sawtooth hum, ring-modulated by an audio-rate LFO (this is
+   *    what makes it "bzzz" instead of a smooth "buuu"),
+   *  - a band-passed white-noise layer for the arc crackle,
+   *  - per-tick jitter of hum pitch, crackle band and LFO depth, so the buzz
+   *    never sounds like a short loop being repeated.
+   */
   public playLaserBeam(): void {
     if (this.audioContext.state === 'suspended') {
       this.audioContext.resume();
     }
-    if (!this.hasVoiceBudget(64) || !this.canPlay('laserBeam', 0.07)) {
-      return;
-    }
+
     const now = this.audioContext.currentTime;
-    const duration = 0.16;
-    const osc = this.audioContext.createOscillator();
-    const gainNode = this.audioContext.createGain();
-    const filter = this.audioContext.createBiquadFilter();
-    osc.type = 'sawtooth';
-    osc.frequency.setValueAtTime(1400, now);
-    osc.frequency.exponentialRampToValueAtTime(220, now + duration);
-    filter.type = 'bandpass';
-    filter.frequency.value = 2600;
-    filter.Q.value = 2.5;
-    gainNode.gain.setValueAtTime(0.12, now);
-    gainNode.gain.exponentialRampToValueAtTime(0.001, now + duration);
-    osc.connect(filter);
-    filter.connect(gainNode);
-    gainNode.connect(this.sfxGain);
-    osc.start(now);
-    osc.stop(now + duration);
-    this.trackVoice(osc);
+    if (now < this.laserNextUpdate) return;
+    this.laserNextUpdate = now + 0.1;
+
+    let voice = this.laserVoice;
+    if (!voice) {
+      const buzz = this.audioContext.createOscillator();
+      buzz.type = 'sawtooth';
+      buzz.frequency.value = 112;
+
+      // The buzz body has to keep the fundamental and its first harmonics, so
+      // this is a low-pass, not a narrow band: a Q-7 bandpass around 900 Hz left
+      // only the 8th harmonic standing and the beam measured ~11x quieter than
+      // the player's own shot.
+      const body = this.audioContext.createBiquadFilter();
+      body.type = 'lowpass';
+      body.frequency.value = 1600;
+      body.Q.value = 0.7;
+
+      // A parallel resonant band adds the metallic edge of a welding arc.
+      const edge = this.audioContext.createBiquadFilter();
+      edge.type = 'bandpass';
+      edge.frequency.value = 1800;
+      edge.Q.value = 1.1;
+      const edgeGain = this.audioContext.createGain();
+      edgeGain.gain.value = 0.5;
+
+      // Audio-rate modulation of the hum's own gain = the grinding buzz grain.
+      const lfo = this.audioContext.createOscillator();
+      lfo.type = 'sawtooth';
+      lfo.frequency.value = 74;
+      const lfoDepth = this.audioContext.createGain();
+      lfoDepth.gain.value = 0.018;
+
+      const gain = this.audioContext.createGain();
+      gain.gain.value = 0;
+
+      const crackleSource = this.audioContext.createBufferSource();
+      crackleSource.buffer = this.createNoiseBuffer(0.5);
+      crackleSource.loop = true;
+      const crackle = this.audioContext.createBiquadFilter();
+      crackle.type = 'bandpass';
+      crackle.frequency.value = 3000;
+      crackle.Q.value = 0.9;
+      const crackleGain = this.audioContext.createGain();
+      crackleGain.gain.value = 0.05;
+
+      buzz.connect(body);
+      body.connect(gain);
+      buzz.connect(edge);
+      edge.connect(edgeGain);
+      edgeGain.connect(gain);
+      lfo.connect(lfoDepth);
+      lfoDepth.connect(gain.gain);
+      crackleSource.connect(crackle);
+      crackle.connect(crackleGain);
+      crackleGain.connect(gain);
+      gain.connect(this.sfxGain);
+
+      buzz.start(now);
+      lfo.start(now);
+      crackleSource.start(now);
+
+      voice = { buzz, lfo, lfoDepth, body, edge, crackle, crackleGain, gain, crackleSource };
+      this.laserVoice = voice;
+    }
+
+    // Jitter per tick so consecutive ticks do not repeat one static timbre.
+    voice.buzz.frequency.setTargetAtTime(104 + Math.random() * 18, now, 0.03);
+    voice.lfo.frequency.setTargetAtTime(64 + Math.random() * 26, now, 0.03);
+    voice.lfoDepth.gain.setTargetAtTime(0.014 + Math.random() * 0.012, now, 0.03);
+    voice.crackle.frequency.setTargetAtTime(2400 + Math.random() * 1600, now, 0.04);
+    voice.crackleGain.gain.setTargetAtTime(0.035 + Math.random() * 0.04, now, 0.04);
+
+    // Hold while the beam is live; the tail releases just after the next tick
+    // would have arrived, so stopping the laser fades out instead of cutting.
+    const g = voice.gain.gain;
+    g.cancelScheduledValues(now);
+    g.setTargetAtTime(0.16, now, 0.012);
+    g.setTargetAtTime(0, now + 0.16, 0.05);
   }
 
   // Play triumphant level-up sound - celebratory fanfare for wave progression
@@ -2004,6 +2086,65 @@ export class SoundManager {
   }
 
   // Freeze hit sound - icy shattering effect with deep rumble
+  // Distinct "whoosh-flick" for the synchronized wave-burst volley: a fast
+  // rising chirp with a thin noise puff, unlike the player's square-laser shot.
+  public playWaveBurst(): void {
+    if (this.audioContext.state === 'suspended') {
+      this.audioContext.resume();
+    }
+
+    if (!this.hasVoiceBudget(64) || !this.canPlay('waveBurst', 0.05)) {
+      return;
+    }
+
+    const now = this.audioContext.currentTime;
+    const duration = 0.3;
+
+    // A "thwip" nobody can mistake for the player's laser or a torpedo: a square
+    // blip falling a fifth and a half, plus a short noise spit under it. Both go
+    // through a low-pass - the previous narrow bandpass (Q 6 at 1.8k) ate about
+    // 30 dB of it and the volley measured inaudible next to a normal shot.
+    const blip = this.audioContext.createOscillator();
+    blip.type = 'square';
+    blip.frequency.setValueAtTime(880, now);
+    blip.frequency.exponentialRampToValueAtTime(300, now + duration * 0.55);
+
+    const blipFilter = this.audioContext.createBiquadFilter();
+    blipFilter.type = 'lowpass';
+    blipFilter.frequency.setValueAtTime(4200, now);
+    blipFilter.frequency.exponentialRampToValueAtTime(900, now + duration);
+    blipFilter.Q.value = 0.8;
+
+    const blipGain = this.audioContext.createGain();
+    blipGain.gain.setValueAtTime(0.16, now);
+    blipGain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+    const spit = this.audioContext.createBufferSource();
+    spit.buffer = this.createNoiseBuffer(0.5);
+    const spitFilter = this.audioContext.createBiquadFilter();
+    spitFilter.type = 'bandpass';
+    spitFilter.frequency.value = 2200;
+    spitFilter.Q.value = 0.8;
+    const spitGain = this.audioContext.createGain();
+    spitGain.gain.setValueAtTime(0.12, now);
+    spitGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
+
+    blip.connect(blipFilter);
+    blipFilter.connect(blipGain);
+    blipGain.connect(this.sfxGain);
+    spit.connect(spitFilter);
+    spitFilter.connect(spitGain);
+    spitGain.connect(this.sfxGain);
+
+    blip.start(now);
+    blip.stop(now + duration);
+    spit.start(now);
+    spit.stop(now + 0.12);
+
+    this.trackVoice(blip);
+    this.trackVoice(spit);
+  }
+
   public playFreezeHit(): void {
     if (this.audioContext.state === 'suspended') {
       this.audioContext.resume();
@@ -2296,6 +2437,21 @@ export class SoundManager {
       }
       this.thrustVoice = null;
       this.thrustNextUpdate = 0;
+    }
+
+    // Persistent laser welder-buzz voice is not in activeSources either
+    if (this.laserVoice) {
+      try {
+        this.laserVoice.gain.gain.cancelScheduledValues(0);
+        this.laserVoice.gain.gain.value = 0;
+        this.laserVoice.buzz.stop();
+        this.laserVoice.lfo.stop();
+        this.laserVoice.crackleSource.stop();
+      } catch {
+        // Sources might already be stopped
+      }
+      this.laserVoice = null;
+      this.laserNextUpdate = 0;
     }
 
     this.activeSources.forEach(source => {

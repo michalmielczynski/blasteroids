@@ -3,13 +3,16 @@ import { Entity } from './Entity'
 import type { EntityType } from './Entity'
 
 /**
- * Rare bonus rock: same physics as an asteroid, but a single bullet shatters
- * it into 3-5 power-ups in one burst.
+ * Rare bonus rock: same physics as an asteroid, but it needs 10 hits to
+ * burst into 3 power-ups in one go.
  */
 export class Diamond extends Entity {
   private maxAge: number = 12
   private age: number = 0
   private blinking: boolean = false
+  private maxHealth: number = 10
+  private currentHealth: number = 10
+  private hitFlashTimer: number = 0
 
   constructor(position: THREE.Vector3) {
     super()
@@ -39,11 +42,41 @@ export class Diamond extends Entity {
   }
 
   public shouldRemove(): boolean {
-    return this.age >= this.maxAge
+    return this.age >= this.maxAge || this.currentHealth <= 0
+  }
+
+  /**
+   * Damage by `amount` (default 1). Returns true when the diamond is destroyed.
+   */
+  public takeDamage(amount: number = 1): boolean {
+    this.currentHealth -= amount
+    if (this.currentHealth <= 0) {
+      return true
+    }
+    // Flash a hot fracture on each hit so the countdown is visible.
+    this.hitFlashTimer = 0.14
+    return false
+  }
+
+  public isCarrierDead(): boolean {
+    return this.currentHealth <= 0
+  }
+
+  public getHealth(): number {
+    return this.currentHealth
+  }
+
+  public getMaxHealth(): number {
+    return this.maxHealth
   }
 
   public update(deltaTime: number): void {
     this.age += deltaTime
+
+    // Expire the hit flash so it decays back to the calm pulse
+    if (this.hitFlashTimer > 0) {
+      this.hitFlashTimer -= deltaTime
+    }
     this.position.add(this.velocity.clone().multiplyScalar(deltaTime))
     this.mesh.position.copy(this.position)
     this.mesh.rotation.z += deltaTime * 2.4
@@ -52,6 +85,11 @@ export class Diamond extends Entity {
     const remaining = this.maxAge - this.age
     this.blinking = remaining < 3
     const material = (this.mesh as THREE.Mesh).material as THREE.MeshStandardMaterial
-    material.emissiveIntensity = this.blinking ? (Math.sin(this.age * 14) * 0.5 + 0.5) * 1.4 : 1.0
+    // Damage shows as a brief hot white-cyan pulse that decays over the hit flash
+    const flash = this.hitFlashTimer > 0 ? this.hitFlashTimer / 0.14 : 0
+    material.emissiveIntensity = flash > 0
+      ? 1.6 + flash * 2.2
+      : this.blinking ? (Math.sin(this.age * 14) * 0.5 + 0.5) * 1.4 : 1.0
+    material.emissive.setHex(flash > 0 ? 0xeeffff : 0x00ffdd)
   }
 }

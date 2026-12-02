@@ -32,6 +32,7 @@ export class Bullet extends Entity {
   // identical configuration, so they all share one compiled shader program.
   private material!: THREE.MeshPhongMaterial
   private isLongRange: boolean = false
+  private waveBurst: boolean = false // Synchronized wave-burst shot (non-lethal)
   /**
    * Emissive multiplier for this bullet's colour, so a magenta or red tracer
    * clears the bloom threshold the way a yellow one does (see
@@ -50,6 +51,7 @@ export class Bullet extends Entity {
     this.rotation = rotation
     this.age = 0
     this.isLongRange = longRangeLevel > 0
+    this.waveBurst = false
 
     // Reset to base defaults every time
     this.initialSize = 0.12
@@ -103,6 +105,36 @@ export class Bullet extends Entity {
     this.mesh.scale.set(this.initialSize, this.initialSize, this.initialSize)
   }
 
+  public setWaveBurst(value: boolean): void {
+    this.waveBurst = value
+    if (value) {
+      // Distinct look: a fat, hot white-cyan dot - clearly not one of the
+      // player's tracers. It has to be readable from the far side of the arena
+      // as a wall of three, so it is drawn well above a normal bullet's size
+      // (0.12 -> 0.32). The hit radius stays smaller than the glow, so flying
+      // through the outer rim is survivable.
+      this.initialSize = 0.32
+      this.finalSize = 0.18
+      this.radius = 0.22
+      this.baseEmissive = bloomEmissiveCompensation(0xeeffff) * 1.6
+      if (this.material) {
+        this.material.color.setHex(0xeeffff)
+        this.material.emissive.setHex(0xeeffff)
+        this.material.emissiveIntensity = this.baseEmissive
+        this.material.opacity = 1.0
+      }
+      // Snap the mesh to the fresh size immediately - update() only smooths
+      // the fade, it would otherwise leave a stale scale for one frame.
+      if (this.mesh) {
+        this.mesh.scale.set(this.initialSize, this.initialSize, this.initialSize)
+      }
+    }
+  }
+
+  public isWaveBurst(): boolean {
+    return this.waveBurst
+  }
+
   public deactivate(): void {
     if (this.mesh && this.mesh.visible !== undefined) {
       this.mesh.visible = false
@@ -151,7 +183,9 @@ export class Bullet extends Entity {
     // Fade brightness and opacity over lifetime
     // Start bright (1.0) and fade to dim (0.2), scaled by the colour's bloom
     // compensation so the halo fades with the tracer instead of snapping off.
-    const brightness = 1.0 - (lifetimeRatio * 0.8)
+    // A wave-burst wall must stay readable for its whole flight; a normal
+    // tracer is allowed to dim out.
+    const brightness = this.waveBurst ? 1.0 - (lifetimeRatio * 0.25) : 1.0 - (lifetimeRatio * 0.8)
     this.material.emissiveIntensity = brightness * this.baseEmissive
     this.material.opacity = brightness
 
