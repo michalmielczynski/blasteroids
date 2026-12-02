@@ -1,91 +1,91 @@
-# Blasteroids
+# BLASTEROIDS
 
-A modern 3D arcade space shooter built with TypeScript, Three.js, and Vite. Wave-based asteroid blasting with momentum physics, power-ups, permanent buildups and a server-side Hall of Fame shared between every player.
+> **The best vibes of the arcade era, rebuilt for the browser.** A nostalgic mash-up of the
+> 1990s greats — Asteroids' Newtonian drift, Galaga's diving swarms, Boulder Dash's greedy
+> diamonds — wrapped in a modern 3D engine and an 8-bit soundtrack that lives rent-free in
+> your head.
 
-![Blasteroids in action](docs/screenshot.png)
+![Blasteroids gameplay](docs/gameplay.mp4)
 
-**Play:** <https://blasteroids-1ns.pages.dev/>
+**Play now, no install:** <https://blasteroids-1ns.pages.dev/>
 
-## Features
+Drop into the cockpit, name your pilot once, and chase a spot on the shared **Hall of Fame**
+that every player on the deployment races for. It's the coin-op feeling you remember — minus
+the quarter.
 
-### Core gameplay
-- Intense asteroid-blasting action with a 3D twist
-- Player controls a spaceship with automatic continuous firing
-- Newtonian physics: momentum-based movement and angular velocity rotation
-- Screen wrapping for all entities
-- Wave-based progression with increasing difficulty and boss waves every 5 levels
+---
 
-### Enemies & hazards
-- **Asteroids**: destructible rocks that split into smaller pieces (3 sizes)
-- **Alien ships** (`AlienShip`): AI enemies that push rocks toward the player — and shove the player's ship too (knock-back, no life lost)
-- **Alien flocks**: Galaga-style formation attacks with dive/circle/spiral patterns
-- **Torpedoes**: slow, durable projectiles (3 HP) fired by alien flocks
-- **Homing missiles**: tracking projectiles that accelerate and seek targets
-- **Black holes**: gravitational hazards that attract nearby asteroids
-- **Boss** (every 5 waves): big enemy with a health bar, shield hits and phases, summons swarms
+## Why you'll love it
 
-### Visuals & audio
-- **Particle effects**: explosions, engine trails, bullet tracers, smoke
-- **Dynamic camera**: shake + flash lights for impacts
-- **Starfield background**: multi-layer parallax with twinkling stars
-- **Procedural sound**: Web Audio API synthesis for effects, music and spatial panning
-- **Welder-buzz laser beam**: persistent per-tick laser voice, not a fresh zap each tick
+- **Pure arcade adrenaline.** Continuous auto-fire, momentum physics and screen-wrapping
+  mayhem. Easy to pick up, impossible to put down.
+- **A love letter to the '90s.** Wave after wave of homages: splitting asteroids, Galaga-style
+  flocks, a boss every 5 levels, and power-ups that hit like a high-score jingle.
+- **Best-voice 8-bit audio.** Every laser zap, explosion and engine hum is synthesized live
+  with the Web Audio API — crunchy chiptune energy, zero audio files.
+- **Glowing retro visuals.** Bloom, screen shake, parallax starfields and neon particle
+  trails that make every kill feel like a jackpot.
+- **Roguelike buildups.** Grab speed, range, firepower and rear-fire upgrades that persist
+  through a run — then lose it all on death and chase it again.
+- **One shared leaderboard.** A server-side Hall of Fame means you're not beating your own
+  browser — you're beating everyone else online.
 
-### Power-ups & buildups
-- **Weapon upgrades**: rapid fire, spread shot, long-range bullets
-- **Shield** (multi-hit), **bombs** (cascading), **rotating blades**, **extra lives**, **score multiplier**, **laser**
-- **Permanent buildups**: speed, range, firepower, rear fire — dropped by aliens, lost on death (roguelike progression)
+## The arsenal
 
-### Shared Hall of Fame
-- Server-side ranked table (`/api/hof`) shared across all players on the deployment
-- Served from a Cloudflare Pages Function backed by KV — zero DB, seeds live server-side
+| | |
+|---|---|
+| **Enemies** | Splitting asteroids · Galaga flocks (dive / circle / spiral) · durable torpedoes · accelerating homing missiles · gravity-well black holes · a multi-phase boss with a health bar |
+| **Power-ups** | Rapid fire · spread shot · long range · multi-hit shield · cascading bombs · rotating blades · extra lives · score multiplier · piercing laser |
+| **Buildups** | Permanent speed, range, firepower and rear-fire — dropped by aliens, lost on death |
 
 ## Controls
-- **↑** thrust · **↓** brake · **← / →** rotate
-- **P** pause · **F** fullscreen
-- Automatic firing — no button required
-- On the welcome screen: edit your pilot name (saved per browser)
 
-## Development
+| Key | Action |
+|---|---|
+| **↑** | Thrust |
+| **↓** | Brake |
+| **← / →** | Rotate |
+| **P** | Pause |
+| **F** | Fullscreen |
+
+Firing is automatic — just fly and survive. On the welcome screen, type your pilot name once;
+it's saved to your browser and stamped on every Hall of Fame run. Touch controls work on
+mobile.
+
+## Built with
+
+TypeScript · Three.js · Vite · Web Audio API · Cloudflare Pages + KV. No game engine, no
+framework bloat — just a hand-tuned render loop and a lot of love for the golden age of
+arcades.
+
+## Run it locally
 
 ```bash
 npm install
-npm run dev        # Vite dev server
-npm run build      # production build into dist/
-npm start          # serve dist/ + /api/hof on :8080 (node server/index.mjs)
+npm run dev        # Vite dev server with hot reload
+npm run build      # production bundle into dist/
+npm start          # serve dist/ + /api/hof on :8080
 npm test           # unit tests
-npm run test:e2e   # Playwright e2e
+npm run test:e2e   # Playwright end-to-end
 ```
 
 ## Deploy
 
-The static bundle lives in `dist/` and the shared Hall of Fame is a **Pages
-Function** at `functions/api/hof.js` backed by a KV namespace bound to the
-project as `HOF_KV`.
-
-**Recommended: Cloudflare Pages → Builds (Git integration).** The Git flow
-reads `functions/` from the repo automatically and deploys on every push to
-`main`; the production domain is `blasteroids-1ns.pages.dev`. This is the only
-flow that ships `functions/` with no extra flags.
-
-Before the first deploy, create the namespace and bind it to the project:
+The static bundle ships from `dist/`, and the shared Hall of Fame is a **Pages Function** at
+`functions/api/hof.js` backed by a KV namespace bound to the project as `HOF_KV`.
 
 ```bash
-wrangler kv namespace create HOF_KV          # note the returned id
-wrangler pages project list                   # confirm the project name
-# then in Dashboard -> Pages -> <project> -> Settings -> Functions -> KV namespace bindings:
-#   Variable name: HOF_KV   ->   the namespace you just created
+wrangler kv namespace create HOF_KV     # create once; note the returned id
+# Dashboard -> Pages -> blasteroids -> Settings -> Functions -> KV namespace bindings:
+#   Variable name: HOF_KV  ->  the namespace you just created
+
+npm run build
+wrangler pages deploy dist              # ships to blasteroids-1ns.pages.dev
 ```
 
-> `wrangler pages deploy dist` (v4) has **no `--functions` flag**, so a bare
-> CLI deploy can ship the static bundle **without** `/api/hof` — the client
-> then silently falls back to the seed aliens and no user scores appear. If you
-> must deploy from the CLI, verify `/api/hof` responds after the deploy, or use
-> the Git-integration flow.
-
-A missing `HOF_KV` binding now returns a `500 {"error":"HOF_KV KV namespace is
-not bound..."}` from `/api/hof` instead of an empty table, so misconfiguration
-is visible rather than mistaken for "no scores yet".
+> **Heads-up:** `wrangler pages deploy` (v4) has no `--functions` flag, so confirm `/api/hof`
+> responds after deploying. A missing `HOF_KV` binding returns a loud `500` from `/api/hof`
+> rather than silently showing an empty table.
 
 ## Repository layout
 
@@ -99,9 +99,11 @@ src/
       ├── ui/HUD.ts
       └── bench/                       # benchmark mode (?bench=...)
 functions/api/hof.js                   # Cloudflare Pages Function (shared Hall of Fame)
-server/hof.mjs + server/index.mjs     # local Node server (same API, for local prod testing)
+server/hof.mjs + server/index.mjs      # local Node server (same API, for local testing)
+docs/                                  # gameplay screencast + screenshot
 tests/                                 # unit + e2e
 ```
 
 ## License
-MIT
+
+MIT — built by fans of the era, for fans of the era.
