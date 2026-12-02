@@ -28,7 +28,7 @@ export const fr: Translations = {
     rapidFire: 'TIR RAPIDE',
     spreadShot: 'TIR DISPERSÉ',
     cascadingBomb: 'BOMBE EN CASCADE',
-    shield: 'BOUCLIER',
+    shield: 'CHAMP DE FORCE',
     extraLife: 'VIE SUPPLÉMENTAIRE',
     score: 'SCORE',
     longRange: 'LONGUE PORTÉE',
@@ -43,7 +43,7 @@ export const fr: Translations = {
     rapidFire: 'Tir Rapide',
     spreadShot: 'Tir Dispersé',
     longRange: 'Longue Portée',
-    shield: 'Bouclier',
+    shield: 'Champ de force',
     laser: 'LASER',
     scoreMultiplier: '2X Score',
     hits: 'coups',
@@ -51,13 +51,11 @@ export const fr: Translations = {
 
   // Notifications
   notifications: {
-    powerupSummoned: 'POWER-UP INVOQUÉ!',
-    summonCooldown: 'Invocation en recharge:',
     allBuildupMaxed: 'TOUTES LES AMÉLIORATIONS MAXIMISÉES!',
     fireFrozen: 'TIR GELÉ!',
     thrustFrozen: 'POUSSÉE GELÉE!',
-    shieldOff: 'BOUCLIER DÉSACTIVÉ',
-    shieldOn: 'BOUCLIER ACTIVÉ',
+    shieldOff: 'CHAMP DE FORCE DÉSACTIVÉ',
+    shieldOn: 'CHAMP DE FORCE ACTIVÉ',
     testAlienSpawned: 'Alien de Test Apparu!',
     testHelperAlienSpawned: 'TEST: Alien Auxiliaire Apparu!',
     testHomingMissiles: 'TEST: MISSILES GUIDÉS!',

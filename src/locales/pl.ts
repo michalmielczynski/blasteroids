@@ -28,7 +28,7 @@ export const pl: Translations = {
     rapidFire: 'SZYBKI OGIEŃ',
     spreadShot: 'STRZAŁ ROZPROSZONY',
     cascadingBomb: 'KASKADOWA BOMBA',
-    shield: 'TARCZA',
+    shield: 'POLE SIŁOWE',
     extraLife: 'DODATKOWE ŻYCIE',
     score: 'PUNKTY',
     longRange: 'DŁUGI ZASIĘG',
@@ -43,7 +43,7 @@ export const pl: Translations = {
     rapidFire: 'Szybki Ogień',
     spreadShot: 'Strzał Rozproszony',
     longRange: 'Długi Zasięg',
-    shield: 'Tarcza',
+    shield: 'Pole siłowe',
     laser: 'LASER',
     scoreMultiplier: '2X Punkty',
     hits: 'trafień',
@@ -51,13 +51,11 @@ export const pl: Translations = {
 
   // Notifications
   notifications: {
-    powerupSummoned: 'ULEPSZENIE PRZYWOŁANE!',
-    summonCooldown: 'Przywołanie w czasie odnowienia:',
     allBuildupMaxed: 'WSZYSTKIE ULEPSZENIA NA MAKSIE!',
     fireFrozen: 'OGIEŃ ZAMROŻONY!',
     thrustFrozen: 'NAPĘD ZAMROŻONY!',
-    shieldOff: 'TARCZA WYŁĄCZONA',
-    shieldOn: 'TARCZA WŁĄCZONA',
+    shieldOff: 'POLE SIŁOWE WYŁĄCZONE',
+    shieldOn: 'POLE SIŁOWE WŁĄCZONE',
     testAlienSpawned: 'Testowy Obcy Przywołany!',
     testHelperAlienSpawned: 'TEST: Pomocniczy Obcy Przywołany!',
     testHomingMissiles: 'TEST: POCISKI NAPROWADZANE!',

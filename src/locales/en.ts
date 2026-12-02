@@ -26,7 +26,7 @@ export const en = {
     rapidFire: 'RAPID FIRE',
     spreadShot: 'SPREAD SHOT',
     cascadingBomb: 'CASCADING BOMB',
-    shield: 'SHIELD',
+    shield: 'FORCE FIELD',
     extraLife: 'EXTRA LIFE',
     score: 'SCORE',
     longRange: 'LONG RANGE',
@@ -41,7 +41,7 @@ export const en = {
     rapidFire: 'Rapid Fire',
     spreadShot: 'Spread Shot',
     longRange: 'Long Range',
-    shield: 'Shield',
+    shield: 'Force Field',
     scoreMultiplier: '2X Score',
     laser: 'Laser',
     hits: 'hits',
@@ -49,13 +49,11 @@ export const en = {
 
   // Notifications
   notifications: {
-    powerupSummoned: 'POWERUP SUMMONED!',
-    summonCooldown: 'Summon on cooldown:',
     allBuildupMaxed: 'ALL BUILDUPS MAXED!',
     fireFrozen: 'FIRE FROZEN!',
     thrustFrozen: 'THRUST FROZEN!',
-    shieldOff: 'SHIELD OFF',
-    shieldOn: 'SHIELD ON',
+    shieldOff: 'FORCE FIELD OFF',
+    shieldOn: 'FORCE FIELD ON',
     testAlienSpawned: 'Test Alien Spawned!',
     testHelperAlienSpawned: 'TEST: Helper Alien Spawned!',
     testHomingMissiles: 'TEST: HOMING MISSILES!',
@@ -159,8 +157,6 @@ export type Translations = {
     hits: string
   }
   notifications: {
-    powerupSummoned: string
-    summonCooldown: string
     allBuildupMaxed: string
     fireFrozen: string
     thrustFrozen: string

@@ -92,8 +92,7 @@ export class Input {
            code === 'KeyZ' ||
            code === 'KeyX' ||
            code === 'KeyP' ||
-           code === 'KeyR' ||
-           code === 'KeyE' // Summon powerup
+           code === 'KeyR'
   }
 
   // Check if any shoot key is pressed

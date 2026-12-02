@@ -28,7 +28,7 @@ export const de: Translations = {
     rapidFire: 'SCHNELLFEUER',
     spreadShot: 'STREUSCHUSS',
     cascadingBomb: 'KASKADENBOMBE',
-    shield: 'SCHILD',
+    shield: 'KRAFTFELD',
     extraLife: 'EXTRA LEBEN',
     score: 'PUNKTE',
     longRange: 'LANGE REICHWEITE',
@@ -43,7 +43,7 @@ export const de: Translations = {
     rapidFire: 'Schnellfeuer',
     spreadShot: 'Streuschuss',
     longRange: 'Lange Reichweite',
-    shield: 'Schild',
+    shield: 'Kraftfeld',
     laser: 'LASER',
     scoreMultiplier: '2X Punkte',
     hits: 'Treffer',
@@ -51,13 +51,11 @@ export const de: Translations = {
 
   // Notifications
   notifications: {
-    powerupSummoned: 'POWER-UP BESCHWOREN!',
-    summonCooldown: 'Beschwörung auf Abklingzeit:',
     allBuildupMaxed: 'ALLE UPGRADES MAXIMIERT!',
     fireFrozen: 'FEUER GEFROREN!',
     thrustFrozen: 'SCHUB GEFROREN!',
-    shieldOff: 'SCHILD AUS',
-    shieldOn: 'SCHILD AN',
+    shieldOff: 'KRAFTFELD AUS',
+    shieldOn: 'KRAFTFELD AN',
     testAlienSpawned: 'Test-Alien Gespawnt!',
     testHelperAlienSpawned: 'TEST: Helfer-Alien Gespawnt!',
     testHomingMissiles: 'TEST: LENKRAKETEN!',

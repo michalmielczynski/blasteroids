@@ -183,42 +183,6 @@ export class EntityManager {
     }
   }
 
-  summonPowerupNearShip(): void {
-    if (!this.game.ship) return;
-    const shipPosition = this.game.ship.getPosition();
-    const angle = Math.random() * Math.PI * 2;
-    const distance = 5 + Math.random() * 3;
-
-    const position = new THREE.Vector3(
-      shipPosition.x + Math.cos(angle) * distance,
-      shipPosition.y + Math.sin(angle) * distance,
-      0
-    );
-
-    const powerUpTypes = this.getAvailablePowerUpTypes();
-    const randomType = powerUpTypes[Math.floor(Math.random() * powerUpTypes.length)];
-    const powerUp = new PowerUp(randomType, position);
-    this.powerUps.push(powerUp);
-    this.game.scene.add(powerUp.getMesh());
-
-    const ring = powerUp.getRing();
-    if (ring) {
-      this.game.scene.add(ring);
-    }
-
-    this.game.particleSystem.createExplosion(position, 0xffff00, 25);
-    this.game.visualEffects.createFlashLight(position, 0xffff00, 100, 0.3);
-    this.game.soundManager.playPowerUp();
-    this.game.cameraController.addShake('impact', 0.2);
-
-    const cooldown = this.game.ship.getSummonCooldown();
-    const t = this.game.i18n.getTranslations();
-    this.game.hud.showPowerUpNotification(
-      `✨ ${t.notifications.powerupSummoned} (${cooldown}${t.time.seconds} ${t.cooldown.cd})`,
-      '#ffff00', 1.5
-    );
-  }
-
   spawnAsteroid(size: AsteroidSize, position: THREE.Vector3): void {
     const asteroid = new Asteroid(size, position, this.game.wave, false);
     this.asteroids.push(asteroid);

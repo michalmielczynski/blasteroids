@@ -1610,48 +1610,6 @@ export class Game {
     }
   }
 
-  private summonPowerupNearShip() {
-    // Spawn a random powerup near the ship (within 5-8 units)
-    const shipPosition = this.ship.getPosition()
-    const angle = Math.random() * Math.PI * 2
-    const distance = 5 + Math.random() * 3 // 5-8 units away
-
-    const position = new THREE.Vector3(
-      shipPosition.x + Math.cos(angle) * distance,
-      shipPosition.y + Math.sin(angle) * distance,
-      0
-    )
-
-    // Use same gradual unlocking system as regular powerup spawning
-    const powerUpTypes = this.getAvailablePowerUpTypes()
-    const randomType = powerUpTypes[Math.floor(Math.random() * powerUpTypes.length)]
-
-    const powerUp = new PowerUp(randomType, position)
-    this.powerUps.push(powerUp)
-    this.scene.add(powerUp.getMesh())
-
-    // Add the rotating ring around the power-up
-    const ring = powerUp.getRing()
-    if (ring) {
-      this.scene.add(ring)
-    }
-
-    // Visual and audio feedback
-    this.particleSystem.createExplosion(position, 0xffff00, 25)
-    this.visualEffects.createFlashLight(position, 0xffff00, 100, 0.3)
-    this.soundManager.playPowerUp()
-    this.cameraController.addShake('impact', 0.2)
-
-    // Show notification
-    const cooldown = this.ship.getSummonCooldown()
-    const t = this.i18n.getTranslations()
-    this.hud.showPowerUpNotification(
-      `✨ ${t.notifications.powerupSummoned} (${cooldown}${t.time.seconds} ${t.cooldown.cd})`,
-      '#ffff00',
-      1.5
-    )
-  }
-  
   private animate = () => {
     // The benchmark stops the loop once its report is published; the main
     // thread must go idle so the driver can collect results via CDP.
@@ -1857,23 +1815,6 @@ export class Game {
           this.scene.add(bullet.getMesh())
         }
         // Rear fire is silent (no sound effect to avoid spam)
-      }
-    }
-
-    // Handle summon powerup ability (E key)
-    if (input.wasJustPressed('KeyE')) {
-      if (this.ship.attemptSummonPowerup()) {
-        // Summon a random powerup near the ship
-        this.summonPowerupNearShip()
-      } else {
-        // Show cooldown remaining notification
-        const remaining = this.ship.getSummonCooldownRemaining()
-        const t = this.i18n.getTranslations()
-        this.hud.showPowerUpNotification(
-          `⏳ ${t.notifications.summonCooldown} ${remaining.toFixed(1)}${t.time.seconds}`,
-          '#888888',
-          1.0
-        )
       }
     }
 

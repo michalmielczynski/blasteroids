@@ -139,9 +139,6 @@ export class Ship extends Entity {
   private readonly maxFirepowerBuildups: number = 20 // +160% size, +6 bullets, huge bomb range
   private readonly maxRearFireBuildups: number = 5 // Max 5 rear fire guns
 
-  // Summon powerup ability (grows with range buildups)
-  private lastSummonTime: number = 0
-  private baseSummonCooldown: number = 30 // 30 seconds base cooldown
 
   // Ship approach animation (level 1 intro)
   private isApproaching: boolean = false
@@ -1327,6 +1324,18 @@ export class Ship extends Entity {
     })
   }
 
+  /**
+   * Debuff applied by a wave-burst hit: drain one active power-up and halve
+   * buildups. The ship survives - it just loses some of its edge.
+   */
+  public expireRandomPowerUp(): string | null {
+    if (this.activePowerUps.size === 0) return null
+    const keys = [...this.activePowerUps.keys()]
+    const key = keys[Math.floor(Math.random() * keys.length)]
+    this.expirePowerUp(key)
+    return key
+  }
+
   public reduceBuildupsOnDeath(): void {
     // Keep only 50% of buildups (rounded down) - significant penalty for death
     this.speedBuildups = Math.floor(this.speedBuildups * 0.5)
@@ -1379,34 +1388,6 @@ export class Ship extends Entity {
 
   public getTotalBuildups(): number {
     return this.speedBuildups + this.rangeBuildups + this.firepowerBuildups + this.rearFireBuildups
-  }
-
-  // Summon powerup ability - cooldown decreases with range buildups
-  public getSummonCooldown(): number {
-    // Each range buildup reduces cooldown by 2 seconds (max -20 seconds at 10 buildups)
-    const cooldownReduction = this.rangeBuildups * 2
-    return Math.max(this.baseSummonCooldown - cooldownReduction, 10) // Minimum 10 seconds
-  }
-
-  public canSummonPowerup(): boolean {
-    const currentTime = performance.now() / 1000
-    const cooldown = this.getSummonCooldown()
-    return (currentTime - this.lastSummonTime) >= cooldown
-  }
-
-  public getSummonCooldownRemaining(): number {
-    const currentTime = performance.now() / 1000
-    const cooldown = this.getSummonCooldown()
-    const elapsed = currentTime - this.lastSummonTime
-    return Math.max(0, cooldown - elapsed)
-  }
-
-  public attemptSummonPowerup(): boolean {
-    if (this.canSummonPowerup()) {
-      this.lastSummonTime = performance.now() / 1000
-      return true // Summon successful
-    }
-    return false // Still on cooldown
   }
 
   public activateBomb(duration: number): void {
