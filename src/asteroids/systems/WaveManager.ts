@@ -89,8 +89,14 @@ export class WaveManager {
     const wave = this.getWave()
     const isBossWave = wave % 5 === 0 && wave >= 5
 
+    // A boss killed by the laser is already nulled out by the main loop before this
+    // check runs (laser damage lands earlier in the frame than bullet collisions,
+    // and the loop nulls the boss the same frame it sees isDead()). Requiring a
+    // non-null corpse here meant laser kills never advanced the level: a null boss
+    // on a boss wave is by definition a dead boss — the spawner creates it
+    // synchronously with the wave, so it is never null *before* the kill.
     const canProceed = isBossWave
-      ? (boss !== null && !bossAlive)
+      ? !bossAlive
       : (!this.hasLiveAsteroids() && this.getBombs().length === 0 && !bossAlive)
 
     // (Debug per-frame console.log removed here: it ran on most frames,
