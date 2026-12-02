@@ -71,7 +71,6 @@ export class Game {
   private diamondCarrier: Asteroid | null = null
   private diamondCarrierSlot = -1
   private asteroidSlotsSpawned = 0
-  private testWaveFireKind: 'assault' | 'elite' = 'assault'
   // Per-swarm-ID wave-fire bookkeeping: one entry per active wave-fire swarm,
   // members reused across frames to avoid per-frame allocation.
   // One entry per live wave-fire swarm: it gets exactly ONE volley, fired the
@@ -1859,58 +1858,6 @@ export class Game {
         }
         // Rear fire is silent (no sound effect to avoid spam)
       }
-    }
-
-    // Test helper: L spawns a laser pickup near the ship
-    if (input.wasJustPressed('KeyL')) {
-      const shipPos = this.ship.getPosition()
-      const angle = Math.random() * Math.PI * 2
-      const position = new THREE.Vector3(
-        shipPos.x + Math.cos(angle) * 5,
-        shipPos.y + Math.sin(angle) * 5,
-        0
-      )
-      const powerUp = new PowerUp('laser', position)
-      this.powerUps.push(powerUp)
-      this.scene.add(powerUp.getMesh())
-      const ring = powerUp.getRing()
-      if (ring) this.scene.add(ring)
-      this.soundManager.playPowerUpAppear('laser')
-    }
-
-    // Test helper: N spawns a single AlienShip near the ship
-    if (input.wasJustPressed('KeyN')) {
-      const shipPos = this.ship.getPosition()
-      const angle = Math.random() * Math.PI * 2
-      const position = new THREE.Vector3(
-        shipPos.x + Math.cos(angle) * 8,
-        shipPos.y + Math.sin(angle) * 8,
-        0
-      )
-      const alien = new AlienShip(position, this.wave)
-      alien.setBulletPool(this.bulletPool)
-      this.aliens.push(alien)
-      this.scene.add(alien.getMesh())
-      this.soundManager.playPowerUpAppear('shield')
-    }
-
-    // Test helper: T spawns a wave-fire swarm (assault, then elite, cycling)
-    if (input.wasJustPressed('KeyT')) {
-      this.testWaveFireKind = this.testWaveFireKind === 'assault' ? 'elite' : 'assault'
-      const bounds = this.getScreenBounds()
-      const swarmId = this.nextSwarmId++
-      const formationSize = 6
-      const baseX = (Math.random() - 0.5) * bounds.width * 0.4
-      const baseY = bounds.top + 8
-      for (let i = 0; i < formationSize; i++) {
-        const offset = this.calculateFormationOffset(i, formationSize, 'line', 0)
-        const flock = new AlienFlock('circle-strafe', this.testWaveFireKind, new THREE.Vector3(baseX + offset.x, baseY + offset.y, 0), formationSize, this.wave, i, swarmId)
-        flock.setBulletPool(this.bulletPool)
-        flock.setTorpedoPool(this.torpedoPool)
-        this.alienFlocks.push(flock)
-        this.scene.add(flock.getMesh())
-      }
-      this.soundManager.playPowerUpAppear('shield')
     }
 
     // Handle summon powerup ability (E key)
