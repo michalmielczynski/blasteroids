@@ -6,25 +6,21 @@ export interface HighScoreEntry {
 
 type NamePromptCallback = (score: number) => void
 
-// Retro-style seed scores — aliens you try to beat
-const SEED_SCORES: HighScoreEntry[] = [
-  { name: 'ALIEN',    score: 2000, date: '' },
-  { name: 'EMPRESS',  score: 1500, date: '' },
-  { name: 'SWARM',    score: 1200, date: '' },
-  { name: 'HOVER',    score: 900,  date: '' },
-  { name: 'RAIDER',   score: 600,  date: '' },
-]
-
+/**
+ * Server-backed Hall of Fame: the table lives on the game server (GET /api/hof)
+ * so every player on the deployment shares one ranked list. The client keeps a
+ * cached copy for synchronous HUD reads; every mutation re-fetches.
+ * The pilot name stays local (per-browser convenience).
+ */
 export class HighScoreManager {
-  private readonly STORAGE_KEY = 'blasteroids_highscores'
   private readonly PILOT_KEY = 'blasteroids_pilot_name'
-  private readonly MAX_SCORES = 10
   private readonly DEFAULT_NAME = 'PILOT'
+  private readonly MAX_SCORES = 10
 
   private onNamePrompt?: NamePromptCallback
-  // Entry written by the last save(): setLatestName() renames exactly this
-  // one (several entries can share the default name after cancelled prompts).
-  private lastSavedEntry: HighScoreEntry | null = null
+  private onTableUpdated?: (scores: HighScoreEntry[]) => void
+  private pendingScore: number | null = null
+  private cached: HighScoreEntry[] | null = null
 
   constructor() {}
 
@@ -32,113 +28,93 @@ export class HighScoreManager {
     this.onNamePrompt = callback
   }
 
-  private getScores(): HighScoreEntry[] {
+  /** Called after the table is fetched or refreshed. */
+  setOnTableUpdated(callback: (scores: HighScoreEntry[]) => void): void {
+    this.onTableUpdated = callback
+  }
+
+  private notifyTable(): void {
+    this.onTableUpdated?.(this.cached ?? [])
+  }
+
+  /** Fetch the shared table. Never throws; keeps the stale cache on error. */
+  async refresh(): Promise<HighScoreEntry[]> {
     try {
-      const data = localStorage.getItem(this.STORAGE_KEY)
-      if (!data) return []
-      const parsed: unknown = JSON.parse(data)
-      if (!Array.isArray(parsed)) return []
-      // Every caller assumes well-formed entries (sorting, slicing, innerHTML
-      // rendering), so drop legacy/corrupted shapes instead of throwing on the
-      // game-over path. Runs only on game over / welcome-Hall-of-Fame builds.
-      const scores: HighScoreEntry[] = []
-      for (let i = 0; i < parsed.length; i++) {
-        const entry = parsed[i] as Partial<HighScoreEntry> | null | undefined
-        if (!entry || typeof entry.name !== 'string' || !Number.isFinite(entry.score)) continue
-        scores.push({
-          name: entry.name,
-          score: entry.score as number,
-          date: typeof entry.date === 'string' ? entry.date : '',
-        })
+      const res = await fetch('/api/hof', { cache: 'no-store' })
+      if (res.ok) {
+        const d = await res.json().catch(() => null)
+        const scores = d?.scores
+        if (Array.isArray(scores)) {
+          this.cached = scores.filter(
+            (e): e is HighScoreEntry =>
+              e && typeof e.name === 'string' && Number.isFinite(e.score),
+          )
+        }
       }
-      return scores
     } catch {
-      // Corrupted data / storage unavailable — start fresh
-      return []
+      // Offline or server down: keep whatever we had.
     }
+    this.notifyTable()
+    return this.cached ?? []
   }
 
-  private saveScores(scores: HighScoreEntry[]): void {
-    try {
-      localStorage.setItem(this.STORAGE_KEY, JSON.stringify(scores))
-    } catch {
-      // Quota exceeded or storage disabled (private mode): keep the session
-      // playable instead of throwing out of the game-over handler.
-    }
+  /** Synchronous read of the cached shared table (best-effort). */
+  public getTopScores(): HighScoreEntry[] {
+    return this.cached ?? []
   }
 
+  /**
+   * Stage a qualifying score. When a name prompt is wired up it is held until
+   * submit()/commitPendingScore() writes it; without a prompt it is submitted
+   * immediately (bench/tests). Returns true when the score qualifies.
+   */
   public save(score: number): boolean {
-    const scores = this.getScores()
-    const entry: HighScoreEntry = {
-      name: this.DEFAULT_NAME,
-      score,
-      date: new Date().toISOString(),
+    // Flush an earlier pending score under the default name before staging a new one.
+    if (this.pendingScore !== null) {
+      void this.submit(this.DEFAULT_NAME)
     }
-
-    // Check if score qualifies for top 10
-    if (scores.length < this.MAX_SCORES || score > scores[scores.length - 1].score) {
-      scores.push(entry)
-      scores.sort((a, b) => b.score - a.score)
-      const trimmed = scores.slice(0, this.MAX_SCORES)
-      this.saveScores(trimmed)
-      this.lastSavedEntry = entry
-
-      // Prompt for name if callback is set
-      if (this.onNamePrompt) {
-        this.onNamePrompt(score)
-      }
-
+    const table = this.cached ?? []
+    const qualifies = table.length < this.MAX_SCORES || score > table[table.length - 1].score
+    if (!qualifies) return false
+    this.pendingScore = score
+    if (this.onNamePrompt) {
+      this.onNamePrompt(score)
       return true
     }
-
-    return false
+    void this.submit(this.DEFAULT_NAME)
+    return true
   }
 
-  public getTopScores(): HighScoreEntry[] {
-    const scores = this.getScores()
-    // Merge with seed data so there's always something to beat
-    const all = [...scores, ...SEED_SCORES]
-    return all.sort((a, b) => b.score - a.score).slice(0, this.MAX_SCORES)
+  public hasPendingScore(): boolean {
+    return this.pendingScore !== null
   }
 
-  public clear(): void {
-    localStorage.removeItem(this.STORAGE_KEY)
-  }
-
-  public isTopScore(score: number): boolean {
-    const scores = this.getScores()
-    if (scores.length < this.MAX_SCORES) return true
-    return score > scores[scores.length - 1].score
-  }
-
-  public setLatestName(name: string): void {
-    const scores = this.getScores()
-    let index = -1
-    // Prefer the entry this session saved (matched by its timestamp/score):
-    // scanning for the last "PILOT" entry down the sorted table could rename
-    // an older entry left over from a cancelled prompt.
-    const saved = this.lastSavedEntry
-    if (saved) {
-      for (let i = 0; i < scores.length; i++) {
-        if (scores[i].date === saved.date && scores[i].score === saved.score) {
-          index = i
-          break
-        }
+  /** Submit the staged score under `name`. No-op without a staged score. */
+  public async submit(name: string): Promise<void> {
+    const score = this.pendingScore
+    this.pendingScore = null
+    if (score === null) return
+    const clean = (name || '').trim() || this.DEFAULT_NAME
+    try {
+      const res = await fetch('/api/hof', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({ name: clean, score }),
+      })
+      if (res.ok) {
+        const d = await res.json().catch(() => null)
+        if (Array.isArray(d?.scores)) this.cached = d.scores
       }
+    } catch {
+      // Submission failed: re-read the table anyway so the HUD stays sane.
     }
-    if (index < 0) {
-      for (let i = scores.length - 1; i >= 0; i--) {
-        if (scores[i].name === this.DEFAULT_NAME) {
-          index = i
-          break
-        }
-      }
-    }
-    if (index < 0) return
-    this.lastSavedEntry = null
-    if (scores[index].name === name) return
-    scores[index].name = name
-    this.saveScores(scores)
+    await this.refresh()
+  }
+
+  /** Flush a staged score under the default name (player declined the prompt). */
+  public commitPendingScore(): void {
+    void this.submit(this.DEFAULT_NAME)
   }
 
   public getDefaultName(): string {

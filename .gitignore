@@ -31,3 +31,4 @@ rust/target/
 .playwright-mcp/
 bench/results/
 bench/v8-u-data/
+server/hof.json

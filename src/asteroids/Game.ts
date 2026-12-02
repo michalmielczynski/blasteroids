@@ -472,6 +472,12 @@ export class Game {
     this.touchInput.enable(this.input)
     this.hud = new HUD(container, this.i18n)
 
+    // Keep the shared server-side table in sync; re-render HUD when it changes.
+    this.highScoreManager.setOnTableUpdated(() => {
+      this.hud.updateHighScoreDisplay(this.highScoreManager.getTopScores())
+    })
+    void this.highScoreManager.refresh()
+
     // Set up high score name prompt callback
     this.highScoreManager.setOnNamePrompt((_score: number) => {
       const overlay = document.getElementById('highscore-name-overlay') as HTMLElement | null
@@ -500,14 +506,17 @@ export class Game {
       if (saveBtn) {
         saveBtn.addEventListener('click', () => {
           const name = input?.value.trim() || 'PILOT'
-          this.highScoreManager.setLatestName(name)
           this.highScoreManager.setPilotName(name)
-          this.hud.updateHighScoreDisplay(this.highScoreManager.getTopScores())
+          // Server POST is fire-and-forget; the table callback re-renders.
+          void this.highScoreManager.submit(name)
           this.hud.saveHighScoreName(this.score, name)
           // Show game over screen after name entry
           if (this.pendingGameOver) {
             this.pendingGameOver = false
-            this.hud.showGameOver(this.score, true, this.highScoreManager.getTopScores())
+            // Give the POST a beat before showing the final table.
+            setTimeout(() => {
+              this.hud.showGameOver(this.score, true, this.highScoreManager.getTopScores())
+            }, 300)
           }
         })
       }
@@ -525,7 +534,9 @@ export class Game {
           // Show game over screen after cancelling name entry
           if (this.pendingGameOver) {
             this.pendingGameOver = false
-            this.hud.showGameOver(this.score, true, this.highScoreManager.getTopScores())
+            setTimeout(() => {
+              this.hud.showGameOver(this.score, true, this.highScoreManager.getTopScores())
+            }, 300)
           }
         })
       }
