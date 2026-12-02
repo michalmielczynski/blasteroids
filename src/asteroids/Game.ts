@@ -1878,6 +1878,22 @@ export class Game {
       this.soundManager.playPowerUpAppear('laser')
     }
 
+    // Test helper: N spawns a single AlienShip near the ship
+    if (input.wasJustPressed('KeyN')) {
+      const shipPos = this.ship.getPosition()
+      const angle = Math.random() * Math.PI * 2
+      const position = new THREE.Vector3(
+        shipPos.x + Math.cos(angle) * 8,
+        shipPos.y + Math.sin(angle) * 8,
+        0
+      )
+      const alien = new AlienShip(position, this.wave)
+      alien.setBulletPool(this.bulletPool)
+      this.aliens.push(alien)
+      this.scene.add(alien.getMesh())
+      this.soundManager.playPowerUpAppear('shield')
+    }
+
     // Test helper: T spawns a wave-fire swarm (assault, then elite, cycling)
     if (input.wasJustPressed('KeyT')) {
       this.testWaveFireKind = this.testWaveFireKind === 'assault' ? 'elite' : 'assault'
@@ -2881,6 +2897,15 @@ export class Game {
         }
       }
 
+      // Check ship-alien collisions: aliens nudge the player's ship, never
+      // deal damage or cost a life - a push, not a hit.
+      if (entity.getType() === 'alien') {
+        const alien = entity as AlienShip
+        if (this.collision.checkCollision(this.ship, entity)) {
+          this.handleAlienShipCollision(alien)
+        }
+      }
+
       // Check ship-torpedo collisions
       if (entity.getType() === 'torpedo') {
         const torpedo = entity as Torpedo
@@ -3799,6 +3824,23 @@ export class Game {
       }, 200)
       this.activeTimeouts.add(respawnTimer as any)
     }
+  }
+
+  private handleAlienShipCollision(alien: AlienShip) {
+    // Momentum transfer, mirroring the asteroid push but gentler for a player
+    // ship that is much smaller and harder to shove: a knock — no damage, no life.
+    const alienVelocity = alien.getVelocity()
+    if (alienVelocity.lengthSq() < 0.01) return
+    const pushDirection = alienVelocity.clone().normalize()
+    const shipVelocity = this.ship.getVelocity()
+    shipVelocity.add(pushDirection.multiplyScalar(12.0))
+    this.ship.setVelocity(shipVelocity)
+
+    // Alien bounces off and keeps pursuing its target.
+    alien.setVelocity(alienVelocity.multiplyScalar(0.6))
+
+    this.visualEffects.createFlashLight(this.ship.getPosition(), 0x00ffff, 40, 0.12)
+    this.soundManager.playHit()
   }
 
   private handleAlienAsteroidCollision(alien: AlienShip, asteroid: Asteroid) {
