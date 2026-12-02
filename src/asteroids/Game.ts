@@ -39,6 +39,11 @@ import type { BenchmarkRunner } from './bench/Benchmark'
 import type { BenchStateCounts, BenchPowerupKind } from './bench/types'
 import type { ShipInput } from './systems/Input'
 
+// Wave-burst volley tuning: a wall of three PARALLEL tracers (never converging)
+// at 80% of a fast tracer's speed, spaced wide enough that a ship can fly
+// through the gaps.
+const WAVE_BURST_SPEED = 20.8
+const WAVE_BURST_SPACING = 2.4
 
 export class Game {
   private i18n: LocalizationManager
@@ -66,7 +71,13 @@ export class Game {
   private diamondCarrier: Asteroid | null = null
   private diamondCarrierSlot = -1
   private asteroidSlotsSpawned = 0
-  private testPowerUpKind: 'shield' | 'rotatingWeapon' = 'shield'
+  private testWaveFireKind: 'assault' | 'elite' = 'assault'
+  // Per-swarm-ID wave-fire bookkeeping: one entry per active wave-fire swarm,
+  // members reused across frames to avoid per-frame allocation.
+  // One entry per live wave-fire swarm: it gets exactly ONE volley, fired the
+  // moment the formation is on screen. `fired` latches so it cannot repeat.
+  private waveFireGroups = new Map<number, { fired: boolean; members: AlienFlock[] }>()
+  private readonly waveBurstOrigin: THREE.Vector3 = new THREE.Vector3()
    private bombs: Bomb[] = []
    private buildups: Buildup[] = []
    private homingMissiles: HomingMissile[] = []
@@ -329,18 +340,45 @@ export class Game {
     const welcomeScreen = document.getElementById('welcome-screen')
     if (welcomeScreen) {
       this.welcomeScreenClickHandler = () => {
+        const wName = document.getElementById('welcome-name-overlay')
+        if (wName && wName.style.display !== 'none') return
         this.startGame()
       }
       welcomeScreen.addEventListener('click', this.welcomeScreenClickHandler)
       this.welcomeScreenKeyHandler = (event: KeyboardEvent) => {
         const ws = document.getElementById('welcome-screen')
+        const wName = document.getElementById('welcome-name-overlay')
         if (!ws || ws.classList.contains('hidden')) return
+        if (wName && wName.style.display !== 'none') return
         if (event.code === 'Space' || event.code === 'Enter') {
           event.preventDefault()
           this.startGame()
         }
       }
       window.addEventListener('keydown', this.welcomeScreenKeyHandler)
+    }
+
+    // Fresh-launch pilot name prompt: only when no name is stored yet. Bench
+    // mode skips it entirely (auto-start must not stall on a dialog).
+    const welcomeNameOverlay = document.getElementById('welcome-name-overlay')
+    if (welcomeNameOverlay) {
+      const isBench = (() => { const p = new URLSearchParams(window.location.search).get('bench'); return !!p && p !== 'off' })()
+      if (!isBench && !this.highScoreManager.getPilotName()) {
+        welcomeNameOverlay.style.display = 'flex'
+        const input = welcomeNameOverlay.querySelector('#welcome-name-input') as HTMLInputElement | null
+        const save = () => {
+          const name = input?.value.trim().toUpperCase() || 'PILOT'
+          this.highScoreManager.setPilotName(name)
+          this.updateWelcomePilotName()
+          welcomeNameOverlay.style.display = 'none'
+          this.hud.updateHighScoreDisplay(this.highScoreManager.getTopScores())
+        }
+        input?.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') { e.preventDefault(); save() }
+          e.stopPropagation()
+        })
+        welcomeNameOverlay.querySelector('#welcome-name-save')?.addEventListener('click', save)
+      }
     }
 
     // Create camera (orthographic for top-down view)
@@ -436,14 +474,18 @@ export class Game {
     // Set up high score name prompt callback
     this.highScoreManager.setOnNamePrompt((_score: number) => {
       const overlay = document.getElementById('highscore-name-overlay') as HTMLElement | null
-      if (overlay) {
-        overlay.style.display = 'flex'
-        const input = overlay.querySelector('#highscore-name-input') as HTMLInputElement | null
-        if (input) {
-          // Pre-fill with last saved pilot name, or default
-          input.value = this.highScoreManager.getPilotName() || this.highScoreManager.getDefaultName()
-          input.focus()
-        }
+      if (!overlay) {
+        // No prompt to answer - write the score under the default name rather
+        // than leaving it staged forever.
+        this.highScoreManager.commitPendingScore()
+        return
+      }
+      overlay.style.display = 'flex'
+      const input = overlay.querySelector('#highscore-name-input') as HTMLInputElement | null
+      if (input) {
+        // Pre-fill with last saved pilot name, or default
+        input.value = this.highScoreManager.getPilotName() || this.highScoreManager.getDefaultName()
+        input.focus()
       }
     })
 
@@ -471,10 +513,14 @@ export class Game {
 
       if (cancelBtn) {
         cancelBtn.addEventListener('click', () => {
+          // Declining to sign the score still records it, under the default
+          // name - the run was good enough to make the table.
+          this.highScoreManager.commitPendingScore()
           const overlay = document.getElementById('highscore-name-overlay') as HTMLElement | null
           if (overlay) {
             overlay.style.display = 'none'
           }
+          this.hud.updateHighScoreDisplay(this.highScoreManager.getTopScores())
           // Show game over screen after cancelling name entry
           if (this.pendingGameOver) {
             this.pendingGameOver = false
@@ -801,6 +847,8 @@ export class Game {
     this.diamondCarrier = null
     this.diamondCarrierSlot = -1
     this.asteroidSlotsSpawned = 0
+    // Wave-burst volleys are once-per-swarm-per-wave: forget the old swarms.
+    this.waveFireGroups.clear()
 
     // Show big "LEVEL X" announcement
     this.hud.showLevelAnnouncement(this.wave)
@@ -1823,22 +1871,23 @@ export class Game {
       this.soundManager.playPowerUpAppear('laser')
     }
 
-    // Test helper: T spawns the shield/rotating-weapon pickup near the ship, alternating
+    // Test helper: T spawns a wave-fire swarm (assault, then elite, cycling)
     if (input.wasJustPressed('KeyT')) {
-      this.testPowerUpKind = this.testPowerUpKind === 'shield' ? 'rotatingWeapon' : 'shield'
-      const shipPos = this.ship.getPosition()
-      const angle = Math.random() * Math.PI * 2
-      const position = new THREE.Vector3(
-        shipPos.x + Math.cos(angle) * 5,
-        shipPos.y + Math.sin(angle) * 5,
-        0
-      )
-      const powerUp = new PowerUp(this.testPowerUpKind, position)
-      this.powerUps.push(powerUp)
-      this.scene.add(powerUp.getMesh())
-      const ring = powerUp.getRing()
-      if (ring) this.scene.add(ring)
-      this.soundManager.playPowerUpAppear(this.testPowerUpKind)
+      this.testWaveFireKind = this.testWaveFireKind === 'assault' ? 'elite' : 'assault'
+      const bounds = this.getScreenBounds()
+      const swarmId = this.nextSwarmId++
+      const formationSize = 6
+      const baseX = (Math.random() - 0.5) * bounds.width * 0.4
+      const baseY = bounds.top + 8
+      for (let i = 0; i < formationSize; i++) {
+        const offset = this.calculateFormationOffset(i, formationSize, 'line', 0)
+        const flock = new AlienFlock('circle-strafe', this.testWaveFireKind, new THREE.Vector3(baseX + offset.x, baseY + offset.y, 0), formationSize, this.wave, i, swarmId)
+        flock.setBulletPool(this.bulletPool)
+        flock.setTorpedoPool(this.torpedoPool)
+        this.alienFlocks.push(flock)
+        this.scene.add(flock.getMesh())
+      }
+      this.soundManager.playPowerUpAppear('shield')
     }
 
     // Handle summon powerup ability (E key)
@@ -2037,12 +2086,24 @@ export class Game {
         flock.getMesh().position.copy(flockPosition)
       }
 
-      // Try to shoot at player (wave 3+, fighter/assault/elite only)
-      const flockBullet = flock.shoot(shipPosition)
+      // Try to shoot at player (wave 3+, fighter/assault/elite only). A ship
+      // already powering down does not open fire on its way out.
+      const flockBullet = flock.isRetiringNow() ? null : flock.shoot(shipPosition)
       if (flockBullet) {
         this.alienBullets.push(flockBullet)
         this.scene.add(flockBullet.getMesh())
         // Don't play sound for every flock shot (would be too noisy with many ships)
+      }
+
+      // Wave-burst: ships in a wave-fire swarm volley together, tracked per swarm
+      if (flock.isWaveFireSwarm() && !flock.isRetiringNow()) {
+        const swarmId = flock.getSwarmId()
+        let group = this.waveFireGroups.get(swarmId)
+        if (!group) {
+          group = { fired: false, members: [] }
+          this.waveFireGroups.set(swarmId, group)
+        }
+        group.members.push(flock)
       }
 
       // Individual ships fire torpedos based on wave progression
@@ -2051,7 +2112,7 @@ export class Game {
       // Wave 5+: Up to 3+ torpedos at once
       // Ships fire individually in waves, never all at once
 
-      if (flock.canFireTorpedo()) {
+      if (!flock.isRetiringNow() && flock.canFireTorpedo()) {
         const torpedo = flock.fireTorpedo(shipPosition)
         if (torpedo) {
           this.torpedos.push(torpedo)
@@ -2069,6 +2130,68 @@ export class Game {
       }
     }
     if (this.profilingEnabled) this.profileStats.alienUpdates = performance.now() - _profAlienStart
+
+    // Wave-burst volleys: fire every wave-fire group every interval, all ships at once.
+    // Bullets are fast, straight-line and non-lethal (see handleWaveBurstHit).
+    for (const [swarmId, group] of this.waveFireGroups) {
+      if (group.members.length === 0) {
+        // Swarm expired - drop the stale entry.
+        this.waveFireGroups.delete(swarmId)
+        continue
+      }
+      if (group.fired) {
+        group.members.length = 0
+        continue
+      }
+
+      // Swarm centre - the volley is a 3-shot wall from the middle of the
+      // formation, not a bullet per ship.
+      let cx = 0
+      let cy = 0
+      for (const member of group.members) {
+        const p = member.getPosition()
+        cx += p.x
+        cy += p.y
+      }
+      cx /= group.members.length
+      cy /= group.members.length
+
+      // Only while the formation is inside the camera view - the volley must
+      // visibly come FROM the ships, so a swarm still inbound above the top
+      // edge (or already flown off) does not get its shot.
+      const halfViewX = this.viewportWidth / 2
+      const halfViewY = this.viewportHeight / 2
+      const cam = this.camera.position
+      if (Math.abs(cx - cam.x) > halfViewX || Math.abs(cy - cam.y) > halfViewY) {
+        group.members.length = 0
+        continue
+      }
+
+      // One volley per swarm, for the lifetime of this wave.
+      group.fired = true
+      this.soundManager.playWaveBurst()
+
+      // All three travel in ONE direction (parallel, never converging) and are
+      // spread sideways instead of fanned, so the wall has gaps the player can
+      // slip through. Speed is deliberately below a normal tracer: the volley
+      // is meant to be read and dodged, not eaten.
+      const aim = Math.atan2(shipPosition.y - cy, shipPosition.x - cx)
+      // Bullet.activate() turns `rotation` into (sin -r, cos -r), so a world
+      // aim angle a maps to rotation = a - PI/2. Same for every bullet -> parallel.
+      const rotation = aim - Math.PI / 2
+      // Perpendicular to the travel direction, for the sideways offset.
+      const perpX = -Math.sin(aim)
+      const perpY = Math.cos(aim)
+      for (let s = 0; s < 3; s++) {
+        const offset = (s - 1) * WAVE_BURST_SPACING
+        this.waveBurstOrigin.set(cx + perpX * offset, cy + perpY * offset, 0)
+        const bullet = this.bulletPool.acquire(this.waveBurstOrigin, rotation, 0xeeffff, 0, WAVE_BURST_SPEED)
+        bullet.setWaveBurst(true)
+        this.alienBullets.push(bullet)
+        this.scene.add(bullet.getMesh())
+      }
+      group.members.length = 0
+    }
 
     // Randomly spawn alien flocks (Galaga-style attacks)
     this.trySpawnAlienFlock(deltaTime)
@@ -2767,6 +2890,15 @@ export class Game {
     // Check ship-boss collision
     if (this.boss && !this.boss.isDead() && this.collision.checkCollision(this.ship, this.boss)) {
       this.handleShipBossCollision()
+    }
+
+    // Wave-burst projectiles vs ship: debuffs, never a life lost
+    for (let i = this.alienBullets.length - 1; i >= 0; i--) {
+      const bullet = this.alienBullets[i]
+      if (!bullet.isWaveBurst()) continue
+      if (this.collision.checkCollision(this.ship, bullet)) {
+        this.handleWaveBurstHit(bullet, i)
+      }
     }
 
     // Torpedo-asteroid collisions (torpedos destroy asteroids) - USE SPATIAL GRID
@@ -3575,6 +3707,42 @@ export class Game {
     }
   }
 
+  // Wave-burst projectiles never kill the player. They drain power-ups,
+  // halve buildups and sometimes freeze fire or thrust (same effects the
+  // fireFreeze/thrustFreeze torpedos apply).
+  private handleWaveBurstHit(bullet: Bullet, bulletIndex: number) {
+    if (this.ship.isInvincibleState()) {
+      this.bulletPool.release(bullet)
+      this.alienBullets.splice(bulletIndex, 1)
+      return
+    }
+
+    // Drain one active power-up and halve buildups
+    this.ship.expireRandomPowerUp()
+    this.ship.reduceBuildupsOnDeath()
+
+    // Remove the bullet
+    this.bulletPool.release(bullet)
+    this.alienBullets.splice(bulletIndex, 1)
+
+    // Effects
+    const pos = bullet.getPosition()
+    this.particleSystem.createExplosion(pos, 0x00ccff, 10)
+    this.visualEffects.createFlashLight(pos, 0x00ccff, 70, 0.22)
+    this.cameraController.addShake('impact', 0.45)
+    this.soundManager.playFreezeHit()
+
+    // ~1 in 2: freeze fire or thrust for 2.5s (non-lethal)
+    const t = this.i18n.getTranslations()
+    if (Math.random() < 0.5) {
+      this.ship.freezeFire(2.5)
+      this.hud.showPowerUpNotification(`❄️ ${t.notifications.fireFrozen}`, '#00ccff', 2.5)
+    } else {
+      this.ship.freezeThrust(2.5)
+      this.hud.showPowerUpNotification(`❄️ ${t.notifications.thrustFrozen}`, '#ffaa00', 2.5)
+    }
+  }
+
   private handleShipAlienBulletCollision(bullet: Bullet, bulletIndex: number) {
     // Check if ship is invincible
     if (this.ship.isInvincibleState()) {
@@ -3770,11 +3938,12 @@ export class Game {
     }
     this.aliens = []
 
-    // Remove all alien flocks
-    for (let i = this.alienFlocks.length - 1; i >= 0; i--) {
-      this.scene.remove(this.alienFlocks[i].getMesh())
+    // Send the flocks out with the same power-down as any other exit - deleting
+    // them here is what made a whole swarm blink off between levels. They stay
+    // in the list; the update loop drops each one when its fade finishes.
+    for (const flock of this.alienFlocks) {
+      flock.beginRetire()
     }
-    this.alienFlocks = []
 
     // Remove all bullets
     for (let i = this.bullets.length - 1; i >= 0; i--) {
@@ -3901,15 +4070,42 @@ export class Game {
     this.scene.add(diamond.getMesh())
   }
 
-  // Diamond hit: burst into 3-5 distinct power-ups (Boulder Dash-style bonus)
+  // Diamond hit: the last 3 hits each drop one power-up (1, then 2, then 3);
+  // the diamond bursts on the 10th hit. Releasing is staggered so the player
+  // sees the diamond crack open one pickup at a time near the end.
   private handleDiamondHit(diamond: Diamond, diamondIndex: number): void {
+    // takeDamage returns true when the diamond dies -> the 10th hit
+    const destroyed = diamond.takeDamage(1)
+    const remaining = diamond.getHealth()
+
+    if (!destroyed) {
+      // Last three hits: release 1, 2, 3 power-ups respectively
+      const bonusCount = remaining >= 1 && remaining <= 3 ? 1 : 0
+      if (bonusCount > 0) {
+        this.spawnDiamondPowerUps(diamond, bonusCount)
+      }
+
+      const pos = diamond.getPosition()
+      this.particleSystem.createExplosion(pos, 0x00ffdd, 4 + bonusCount * 3)
+      this.visualEffects.createFlashLight(pos, 0x00ffdd, 40 + bonusCount * 30, 0.12)
+      this.soundManager.playHit()
+      return
+    }
+
+    // Final hit: the diamond itself blows apart, no extra power-ups
     const pos = diamond.getPosition()
     this.scene.remove(diamond.getMesh())
     this.diamonds.splice(diamondIndex, 1)
 
-    // Three power-ups, exclusively from the shield / rotating weapons / spread set.
+    this.particleSystem.createExplosion(pos, 0x00ffdd, 30)
+    this.visualEffects.createFlashLight(pos, 0x00ffdd, 90, 0.3)
+    this.cameraController.addShake('explosion', 0.6)
+    this.soundManager.playPowerUpBig()
+  }
+
+  private spawnDiamondPowerUps(diamond: Diamond, count: number): void {
+    const pos = diamond.getPosition()
     const pool = ['shield', 'rotatingWeapon', 'spread'] as const
-    const count = 3
     const placed = new Set<string>()
     const angle0 = Math.random() * Math.PI * 2
     for (let i = 0; i < count; i++) {
@@ -3933,11 +4129,6 @@ export class Game {
       if (ring) this.scene.add(ring)
       this.soundManager.playPowerUpAppear(type as any)
     }
-
-    this.particleSystem.createExplosion(pos, 0x00ffdd, 30)
-    this.visualEffects.createFlashLight(pos, 0x00ffdd, 90, 0.3)
-    this.cameraController.addShake('explosion', 0.6)
-    this.soundManager.playPowerUpBig()
   }
 
   private applyLaserBeam(): void {
