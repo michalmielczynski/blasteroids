@@ -3791,6 +3791,11 @@ export class Game {
   }
 
   private triggerGameOver(): void {
+    // Death can be detected by several collision handlers in the same frame;
+    // without this guard each call re-stages and flushes pendingScore, so a
+    // submit().then() renders showGameOver on the stale pre-POST cache even
+    // though the server already stored the run.
+    if (this.gameOver) return
     this.gameOver = true
 
     // Exit fullscreen — browser blocks input focus on overlays in fullscreen mode
